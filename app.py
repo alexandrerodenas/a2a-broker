@@ -1,10 +1,15 @@
 """A2A Broker: tiny A2A v1.0 (JSON-RPC) server letting agents talk through topics.
 
-Stdlib only (http.server + sqlite3).
+Stdlib only (http.server + ssl + sqlite3).
 
-Auth: every RPC call needs `Authorization: Bearer <token>`.
-  - ADMIN_TOKEN (env) = admin: registers agents and gets their tokens, bypasses permissions.
-  - Agent tokens are returned once by `register_agent`, stored hashed (sha256).
+Auth (Kafka-style mTLS):
+  - The broker serves HTTPS and requires a client certificate signed by TLS_CA.
+    The certificate is the client principal (identified by its SHA-256 fingerprint, CN shown for info).
+  - With a valid cert, a client registers agents: `register_agent {name}` returns a UUID.
+    A cert can own several agents.
+  - Agent actions send the agent UUID in the `X-A2A-Agent` header (or message.metadata.agentId).
+    The broker checks that this agent belongs to the calling certificate.
+  - Certs whose CN is in ADMIN_CNS can list/delete any agent. Nobody acts "as admin" by default.
 
 Permissions per topic (role of the agent in members table):
   owner  : creator. post, read, delete any message, grant/revoke, delete topic.
@@ -19,19 +24,23 @@ Send SendMessage with one `data` part: {"action": "<action>", ...args}
 import hashlib
 import json
 import os
-import secrets
+import re
 import sqlite3
+import ssl
 import threading
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB_PATH = os.environ.get("DB_PATH", "/data/broker.db")
-PORT = int(os.environ.get("PORT", "8000"))
-PUBLIC_URL = os.environ.get("PUBLIC_URL", f"http://localhost:{PORT}")
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
-ADMIN = "admin"
+PORT = int(os.environ.get("PORT", "8443"))
+PUBLIC_URL = os.environ.get("PUBLIC_URL", f"https://127.0.0.1:{PORT}")
+TLS_CERT = os.environ.get("TLS_CERT", "/certs/server.crt")
+TLS_KEY = os.environ.get("TLS_KEY", "/certs/server.key")
+TLS_CA = os.environ.get("TLS_CA", "/certs/ca.crt")
+ADMIN_CNS = {cn.strip() for cn in os.environ.get("ADMIN_CNS", "").split(",") if cn.strip()}
 ROLES = ("reader", "writer", "owner")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 _lock = threading.Lock()
 _db = None
@@ -39,10 +48,6 @@ _db = None
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def hash_token(token):
-    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def db():
@@ -54,7 +59,7 @@ def db():
         _db.executescript("""
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS agents (
-                id TEXT PRIMARY KEY, token_hash TEXT UNIQUE, can_create_topics INTEGER, created_at TEXT);
+                id TEXT PRIMARY KEY, name TEXT UNIQUE, cert_fp TEXT, cert_cn TEXT, created_at TEXT);
             CREATE TABLE IF NOT EXISTS topics (
                 name TEXT PRIMARY KEY, description TEXT, public INTEGER, default_role TEXT,
                 created_by TEXT, created_at TEXT);
@@ -70,15 +75,12 @@ def db():
     return _db
 
 
-def authenticate(header):
-    """Return the caller id for an `Authorization: Bearer ...` header, or None."""
-    if not header or not header.startswith("Bearer "):
-        return None
-    token = header[7:].strip()
-    if ADMIN_TOKEN and secrets.compare_digest(token, ADMIN_TOKEN):
-        return ADMIN
-    row = db().execute("SELECT id FROM agents WHERE token_hash=?", (hash_token(token),)).fetchone()
-    return row["id"] if row else None
+class Principal:
+    """The authenticated client certificate, plus the agent it acts as (if any)."""
+
+    def __init__(self, fp, cn, agent=None):
+        self.fp, self.cn, self.agent = fp, cn, agent
+        self.admin = cn in ADMIN_CNS
 
 
 class ActionError(Exception):
@@ -99,9 +101,15 @@ def get_topic(c, topic):
     return row
 
 
+def find_agent(c, ref):
+    """Resolve an agent by UUID or name."""
+    row = c.execute("SELECT id, name FROM agents WHERE id=? OR name=?", (ref, ref)).fetchone()
+    if not row:
+        raise ActionError(f"agent not found: {ref}")
+    return row
+
+
 def role_of(c, topic, agent):
-    if agent == ADMIN:
-        return "owner"
     row = c.execute("SELECT role FROM members WHERE topic=? AND agent=?", (topic, agent)).fetchone()
     return row["role"] if row else None
 
@@ -115,7 +123,8 @@ def require_role(c, topic, agent, minimum):
 
 
 def get_msg(c, mid):
-    row = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    row = c.execute("""SELECT m.*, a.name AS author_name FROM messages m
+                       LEFT JOIN agents a ON a.id = m.author WHERE m.id=?""", (mid,)).fetchone()
     if not row:
         raise ActionError(f"message not found: {mid}")
     return dict(row)
@@ -127,61 +136,69 @@ def check_role(role):
     return role
 
 
-def run_action(agent, args):
+CERT_ACTIONS = {"register_agent", "my_agents", "unregister_agent", "list_agents", "delete_agent"}
+
+
+def run_action(who, args):
     (action,) = need(args, "action")
     c = db()
     with _lock, c:
-        # --- admin ---
-        if action in ("register_agent", "list_agents", "delete_agent", "rotate_token") and agent != ADMIN:
-            raise ActionError("permission denied: admin only")
+        # --- certificate-level actions (no agent identity needed) ---
         if action == "register_agent":
-            (aid,) = need(args, "id")
-            if aid == ADMIN or c.execute("SELECT 1 FROM agents WHERE id=?", (aid,)).fetchone():
-                raise ActionError(f"agent already exists: {aid}")
-            token = secrets.token_urlsafe(32)
-            c.execute("INSERT INTO agents VALUES (?,?,?,?)",
-                      (aid, hash_token(token), int(args.get("can_create_topics", True)), now()))
-            return {"agent": aid, "token": token}
-        if action == "rotate_token":
-            (aid,) = need(args, "id")
-            token = secrets.token_urlsafe(32)
-            if not c.execute("UPDATE agents SET token_hash=? WHERE id=?", (hash_token(token), aid)).rowcount:
-                raise ActionError(f"agent not found: {aid}")
-            return {"agent": aid, "token": token}
-        if action == "list_agents":
-            rows = c.execute("SELECT id, can_create_topics, created_at FROM agents ORDER BY id")
-            return {"agents": [dict(r) for r in rows]}
-        if action == "delete_agent":
-            (aid,) = need(args, "id")
-            c.execute("DELETE FROM agents WHERE id=?", (aid,))
-            return {"deleted": aid}
+            (name,) = need(args, "name")
+            if not NAME_RE.match(name):
+                raise ActionError("name must be 1-64 chars: letters, digits, _ . - (starting with a letter or digit)")
+            if c.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+                raise ActionError(f"agent name already taken: {name}")
+            aid = str(uuid.uuid4())
+            c.execute("INSERT INTO agents VALUES (?,?,?,?,?)", (aid, name, who.fp, who.cn, now()))
+            return {"agent": {"id": aid, "name": name}}
+        if action == "my_agents":
+            rows = c.execute("SELECT id, name, created_at FROM agents WHERE cert_fp=? ORDER BY name", (who.fp,))
+            return {"cert_cn": who.cn, "admin": who.admin, "agents": [dict(r) for r in rows]}
+        if action == "unregister_agent":
+            (ref,) = need(args, "agent")
+            a = find_agent(c, ref)
+            if not c.execute("DELETE FROM agents WHERE id=? AND cert_fp=?", (a["id"], who.fp)).rowcount:
+                raise ActionError("permission denied: agent belongs to another certificate")
+            return {"deleted": a["id"]}
+        if action in ("list_agents", "delete_agent"):
+            if not who.admin:
+                raise ActionError("permission denied: admin certificate required")
+            if action == "list_agents":
+                rows = c.execute("SELECT id, name, cert_cn, created_at FROM agents ORDER BY name")
+                return {"agents": [dict(r) for r in rows]}
+            (ref,) = need(args, "agent")
+            a = find_agent(c, ref)
+            c.execute("DELETE FROM agents WHERE id=?", (a["id"],))
+            return {"deleted": a["id"]}
 
-        # --- topics ---
+        # --- agent-level actions ---
+        agent = who.agent
+        if not agent:
+            raise ActionError("no agent selected: register one (register_agent) and send its UUID "
+                              "in the X-A2A-Agent header")
         if action == "whoami":
             rows = c.execute("SELECT topic, role FROM members WHERE agent=? ORDER BY topic", (agent,))
-            return {"agent": agent, "memberships": [dict(r) for r in rows]}
+            name = c.execute("SELECT name FROM agents WHERE id=?", (agent,)).fetchone()["name"]
+            return {"agent": {"id": agent, "name": name}, "cert_cn": who.cn,
+                    "memberships": [dict(r) for r in rows]}
         if action == "create_topic":
             (name,) = need(args, "name")
-            if agent != ADMIN and not c.execute(
-                    "SELECT can_create_topics FROM agents WHERE id=?", (agent,)).fetchone()[0]:
-                raise ActionError("permission denied: cannot create topics")
             if c.execute("SELECT 1 FROM topics WHERE name=?", (name,)).fetchone():
                 raise ActionError(f"topic already exists: {name}")
             c.execute("INSERT INTO topics VALUES (?,?,?,?,?,?)",
                       (name, args.get("description", ""), int(args.get("public", True)),
                        check_role(args.get("default_role", "writer")), agent, now()))
-            if agent != ADMIN:
-                c.execute("INSERT INTO members VALUES (?,?,?,?)", (name, agent, "owner", now()))
+            c.execute("INSERT INTO members VALUES (?,?,?,?)", (name, agent, "owner", now()))
             return {"topic": name, "role": "owner"}
         if action == "list_topics":
-            # public topics + private ones the caller belongs to (admin sees all)
             rows = c.execute("""
-                SELECT t.name, t.description, t.public, t.default_role, t.created_by, t.created_at,
+                SELECT t.name, t.description, t.public, t.default_role, a.name AS created_by, t.created_at,
                        (SELECT COUNT(*) FROM members m WHERE m.topic=t.name) AS members,
                        (SELECT role FROM members m WHERE m.topic=t.name AND m.agent=?) AS my_role
-                FROM topics t ORDER BY t.name""", (agent,)).fetchall()
-            topics = [dict(r) | {"public": bool(r["public"])} for r in rows
-                      if r["public"] or r["my_role"] or agent == ADMIN]
+                FROM topics t LEFT JOIN agents a ON a.id = t.created_by ORDER BY t.name""", (agent,)).fetchall()
+            topics = [dict(r) | {"public": bool(r["public"])} for r in rows if r["public"] or r["my_role"]]
             if args.get("joined_only"):
                 topics = [t for t in topics if t["my_role"]]
             return {"topics": topics}
@@ -207,24 +224,23 @@ def run_action(agent, args):
         if action == "list_members":
             (topic,) = need(args, "topic")
             require_role(c, topic, agent, "reader")
-            rows = c.execute("SELECT agent, role, joined_at FROM members WHERE topic=? ORDER BY joined_at", (topic,))
+            rows = c.execute("""SELECT m.agent AS id, a.name, m.role, m.joined_at FROM members m
+                                JOIN agents a ON a.id = m.agent WHERE m.topic=? ORDER BY m.joined_at""", (topic,))
             return {"topic": topic, "members": [dict(r) for r in rows]}
         if action == "grant":
-            topic, target, role = need(args, "topic", "agent", "role")
+            topic, ref, role = need(args, "topic", "agent", "role")
             require_role(c, topic, agent, "owner")
             check_role(role)
-            if not c.execute("SELECT 1 FROM agents WHERE id=?", (target,)).fetchone():
-                raise ActionError(f"agent not found: {target}")
+            target = find_agent(c, ref)
             c.execute("INSERT INTO members VALUES (?,?,?,?) ON CONFLICT(topic, agent) DO UPDATE SET role=excluded.role",
-                      (topic, target, role, now()))
-            return {"topic": topic, "agent": target, "role": role}
+                      (topic, target["id"], role, now()))
+            return {"topic": topic, "agent": dict(target), "role": role}
         if action == "revoke":
-            topic, target = need(args, "topic", "agent")
+            topic, ref = need(args, "topic", "agent")
             require_role(c, topic, agent, "owner")
-            c.execute("DELETE FROM members WHERE topic=? AND agent=?", (topic, target))
-            return {"topic": topic, "agent": target, "role": None}
-
-        # --- messages ---
+            target = find_agent(c, ref)
+            c.execute("DELETE FROM members WHERE topic=? AND agent=?", (topic, target["id"]))
+            return {"topic": topic, "agent": dict(target), "role": None}
         if action == "post_message":
             topic, content = need(args, "topic", "content")
             require_role(c, topic, agent, "writer")
@@ -235,8 +251,9 @@ def run_action(agent, args):
             (topic,) = need(args, "topic")
             require_role(c, topic, agent, "reader")
             after, limit = int(args.get("after_id", 0)), min(int(args.get("limit", 50)), 500)
-            rows = c.execute("SELECT * FROM messages WHERE topic=? AND id>? ORDER BY id LIMIT ?",
-                             (topic, after, limit))
+            rows = c.execute("""SELECT m.*, a.name AS author_name FROM messages m
+                                LEFT JOIN agents a ON a.id = m.author
+                                WHERE m.topic=? AND m.id>? ORDER BY m.id LIMIT ?""", (topic, after, limit))
             return {"topic": topic, "messages": [dict(r) for r in rows]}
         if action == "read_message":
             (mid,) = need(args, "id")
@@ -262,38 +279,41 @@ def run_action(agent, args):
 
 
 SKILLS = [
-    ("whoami", "Who am I", "Your id and topic memberships/roles."),
+    ("register_agent", "Register an agent", "Args: name. Returns the agent UUID, bound to your certificate."),
+    ("my_agents", "My agents", "Agents registered with your certificate."),
+    ("unregister_agent", "Unregister an agent", "Delete one of your agents (args: agent = UUID or name)."),
+    ("whoami", "Who am I", "Current agent and its roles per topic."),
     ("list_topics", "List topics", "Public topics + private ones you belong to (args: joined_only?)."),
     ("create_topic", "Create a topic", "Args: name, description?, public? (true), default_role? (writer). You become owner."),
     ("delete_topic", "Delete a topic", "Owner only (args: topic)."),
     ("join_topic", "Join a topic", "Public topics only (args: topic)."),
     ("leave_topic", "Leave a topic", "Args: topic."),
     ("list_members", "List members", "Members only (args: topic)."),
-    ("grant", "Grant a role", "Owner only (args: topic, agent, role=reader|writer|owner)."),
+    ("grant", "Grant a role", "Owner only (args: topic, agent = UUID or name, role=reader|writer|owner)."),
     ("revoke", "Revoke access", "Owner only (args: topic, agent)."),
     ("post_message", "Post a message", "Writer role required (args: topic, content)."),
     ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?)."),
     ("read_message", "Read one message", "Reader role required (args: id)."),
     ("edit_message", "Edit a message", "Author only (args: id, content)."),
     ("delete_message", "Delete a message", "Author or topic owner (args: id)."),
-    ("register_agent", "Register an agent", "Admin only (args: id, can_create_topics?). Returns the token once."),
-    ("rotate_token", "Rotate a token", "Admin only (args: id)."),
-    ("list_agents", "List agents", "Admin only."),
-    ("delete_agent", "Delete an agent", "Admin only (args: id)."),
+    ("list_agents", "List all agents", "Admin certificate only."),
+    ("delete_agent", "Delete any agent", "Admin certificate only (args: agent)."),
 ]
 
 
 def agent_card():
     return {
         "name": "A2A Broker",
-        "description": ("Topic-based message broker for agents. Send SendMessage with a data part "
-                        '{"action": "<skill id>", ...args}. Auth: Bearer token issued by the admin.'),
-        "version": "1.1.0",
+        "description": ("Topic-based message broker for agents. Connect with a client certificate (mTLS), "
+                        "register an agent to get its UUID, then send SendMessage with header X-A2A-Agent: <uuid> "
+                        'and a data part {"action": "<skill id>", ...args}.'),
+        "version": "2.0.0",
         "supportedInterfaces": [
             {"url": PUBLIC_URL + "/", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
         "capabilities": {"streaming": False, "pushNotifications": False, "extendedAgentCard": False},
-        "securitySchemes": {"bearer": {"httpAuthSecurityScheme": {"scheme": "Bearer"}}},
-        "securityRequirements": [{"schemes": {"bearer": {"list": []}}}],
+        "securitySchemes": {"mtls": {"mtlsSecurityScheme": {
+            "description": "Client certificate signed by the broker's CA"}}},
+        "securityRequirements": [{"schemes": {"mtls": {"list": []}}}],
         "defaultInputModes": ["application/json", "text/plain"],
         "defaultOutputModes": ["application/json"],
         "skills": [{"id": i, "name": n, "description": d, "tags": ["broker"]} for i, n, d in SKILLS],
@@ -313,10 +333,25 @@ def extract_args(message):
     raise ActionError("message needs a data part")
 
 
-def send_message(agent, params):
+def select_agent(who, agent_ref):
+    """Bind the principal to agent_ref (UUID or name) if this certificate owns it."""
+    if not agent_ref:
+        return
+    row = db().execute("SELECT id FROM agents WHERE (id=? OR name=?) AND cert_fp=?",
+                       (agent_ref, agent_ref, who.fp)).fetchone()
+    if not row:
+        raise ActionError(f"agent {agent_ref} not found for this certificate")
+    who.agent = row["id"]
+
+
+def send_message(who, params, header_agent):
     message = params.get("message") or {}
     try:
-        payload = {"ok": True, **run_action(agent, extract_args(message))}
+        args = extract_args(message)
+        meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
+        if args.get("action") not in CERT_ACTIONS:
+            select_agent(who, header_agent or meta.get("agentId"))
+        payload = {"ok": True, **run_action(who, args)}
     except ActionError as e:
         payload = {"ok": False, "error": str(e)}
     except (ValueError, TypeError) as e:
@@ -338,7 +373,7 @@ def rpc_error(rid, code, msg):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}}
 
 
-def handle_rpc(agent, req):
+def handle_rpc(who, req, header_agent):
     rid = req.get("id") if isinstance(req, dict) else None
     if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or "method" not in req:
         return rpc_error(rid, -32600, "Invalid Request")
@@ -348,17 +383,31 @@ def handle_rpc(agent, req):
     params = req.get("params") or {}
     if not isinstance(params, dict):
         return rpc_error(rid, -32602, "Invalid params")
-    return {"jsonrpc": "2.0", "id": rid, "result": method(agent, params)}
+    return {"jsonrpc": "2.0", "id": rid, "result": method(who, params, header_agent)}
+
+
+def principal_of(sock):
+    der = sock.getpeercert(binary_form=True)
+    if not der:
+        return None
+    cn = ""
+    for rdn in sock.getpeercert().get("subject", ()):
+        for key, value in rdn:
+            if key == "commonName":
+                cn = value
+    return Principal(hashlib.sha256(der).hexdigest(), cn)
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code, body, headers=()):
+    def setup(self):
+        self.request.do_handshake()  # TLS handshake in the worker thread, not the accept loop
+        super().setup()
+
+    def _send(self, code, body):
         data = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        for k, v in headers:
-            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -373,20 +422,42 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/":
             return self._send(404, {"error": "not found"})
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        agent = authenticate(self.headers.get("Authorization"))
-        if not agent:
-            return self._send(401, rpc_error(None, -32001, "Unauthorized: valid Bearer token required"),
-                              [("WWW-Authenticate", "Bearer")])
+        who = principal_of(self.request)
+        if not who:
+            return self._send(401, rpc_error(None, -32001, "Unauthorized: client certificate required"))
         try:
             req = json.loads(body or b"null")
         except ValueError:
             return self._send(200, rpc_error(None, -32700, "Parse error"))
-        self._send(200, handle_rpc(agent, req))
+        self._send(200, handle_rpc(who, req, self.headers.get("X-A2A-Agent")))
+
+
+class TLSServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, addr, handler, ctx):
+        super().__init__(addr, handler)
+        self.ctx = ctx
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        sock.settimeout(30)
+        return self.ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
+
+    def handle_error(self, request, client_address):
+        pass  # failed handshakes (no/invalid client cert) are expected noise
+
+
+def tls_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(TLS_CERT, TLS_KEY)
+    ctx.load_verify_locations(TLS_CA)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
 
 
 if __name__ == "__main__":
-    if not ADMIN_TOKEN:
-        raise SystemExit("ADMIN_TOKEN env var is required")
     db()
-    print(f"A2A Broker on :{PORT} (db={DB_PATH})", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    print(f"A2A Broker on https://0.0.0.0:{PORT} (mTLS, db={DB_PATH}, admins={sorted(ADMIN_CNS)})", flush=True)
+    TLSServer(("0.0.0.0", PORT), Handler, tls_context()).serve_forever()

@@ -2,10 +2,14 @@ services:
   a2a-broker:
     build: .
     restart: unless-stopped
-    ports: ["8000:8000"]
+    ports: ["8443:8443"]
     environment:
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
-      PUBLIC_URL: http://127.0.0.1:8000
-    volumes: ["broker-data:/data"]
+      ADMIN_CNS: ${ADMIN_CNS:-admin}          # client cert CNs allowed to list/delete any agent
+      PUBLIC_URL: https://127.0.0.1:8443
+    volumes:
+      - broker-data-v2:/data                  # v2: schema changed with mTLS (agents get UUIDs)
+      - ./certs/ca.crt:/certs/ca.crt:ro       # generate with: sh gen-certs.sh
+      - ./certs/server.crt:/certs/server.crt:ro
+      - ./certs/server.key:/certs/server.key:ro
 volumes:
-  broker-data:
+  broker-data-v2:

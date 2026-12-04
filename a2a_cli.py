@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """CLI for the A2A Broker (stdlib only). Output: JSON on stdout. Exit 1 on error.
 
-Credentials, by priority: --url/--token flags > A2A_URL/A2A_TOKEN env > saved login > default URL.
-`a2a login` checks a token against the broker and saves URL + token to
-~/.config/a2a/config.json (Windows: %APPDATA%\\a2a\\config.json), readable only by you.
+Auth is mTLS (like a Kafka broker): a client certificate + key signed by the broker's CA,
+plus the CA cert to trust the broker. Then `a2a register <name>` creates an agent and
+returns its UUID; the CLI selects it automatically (`a2a use <name|uuid>` to switch).
+
+Settings, by priority: flags > env (A2A_URL, A2A_CERT, A2A_KEY, A2A_CA, A2A_AGENT) > saved login.
+`a2a login` checks the certificate against the broker and saves the settings to
+~/.config/a2a/config.json (Windows: %APPDATA%/a2a/config.json), readable only by you.
 """
 import argparse
-import getpass
 import json
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.request
 import uuid
+
+DEFAULT_URL = "https://127.0.0.1:8443"
+SETTINGS = ("url", "cert", "key", "ca", "agent")
 
 
 def fast_url(url):
@@ -20,24 +27,38 @@ def fast_url(url):
     return url.replace("://localhost", "://127.0.0.1", 1)
 
 
-def call(url, token, args):
-    url = fast_url(url)
+def ssl_context(s):
+    ctx = ssl.create_default_context(cafile=s.get("ca") or None)
+    if s.get("cert"):
+        ctx.load_cert_chain(s["cert"], s.get("key") or None)
+    return ctx
+
+
+def http(s, path, body=None):
+    url = fast_url(s["url"]).rstrip("/") + path
+    headers = {"Content-Type": "application/json", "A2A-Version": "1.0"}
+    if s.get("agent"):
+        headers["X-A2A-Agent"] = s["agent"]
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body else None, headers=headers,
+                                 method="POST" if body else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ssl_context(s)) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return json.load(e)
+        except ValueError:
+            return {"error": {"message": f"HTTP {e.code}"}}
+    except (urllib.error.URLError, ssl.SSLError, ConnectionError) as e:
+        reason = getattr(e, "reason", e)
+        return {"error": {"message": f"cannot reach {url}: {reason}"}}
+
+
+def call(s, args):
     body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendMessage",
             "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
                                    "parts": [{"data": args, "mediaType": "application/json"}]}}}
-    req = urllib.request.Request(url.rstrip("/") + "/", data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "A2A-Version": "1.0",
-                                          "Authorization": f"Bearer {token}"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            resp = json.load(r)
-    except urllib.error.HTTPError as e:
-        try:
-            resp = json.load(e)
-        except ValueError:
-            return {"ok": False, "error": f"HTTP {e.code}"}
-    except urllib.error.URLError as e:
-        return {"ok": False, "error": f"cannot reach {url}: {e.reason}"}
+    resp = http(s, "/", body)
     if "error" in resp:
         return {"ok": False, "error": resp["error"]["message"]}
     return resp["result"]["message"]["parts"][0]["data"]
@@ -60,6 +81,9 @@ def kv(pairs):
 
 # command -> (action, [(arg, kwargs)...], builder(ns) -> dict of action args)
 COMMANDS = {
+    "register": ("register_agent", [("name", {})], lambda a: {"name": a.name}),
+    "agents": ("my_agents", [], lambda a: {}),
+    "unregister": ("unregister_agent", [("target", {"metavar": "agent", "help": "name or UUID"})], lambda a: {"agent": a.target}),
     "whoami": ("whoami", [], lambda a: {}),
     "topics": ("list_topics", [("--joined", {"action": "store_true"})],
                lambda a: {"joined_only": a.joined}),
@@ -72,9 +96,10 @@ COMMANDS = {
     "join": ("join_topic", [("topic", {})], lambda a: {"topic": a.topic}),
     "leave": ("leave_topic", [("topic", {})], lambda a: {"topic": a.topic}),
     "members": ("list_members", [("topic", {})], lambda a: {"topic": a.topic}),
-    "grant": ("grant", [("topic", {}), ("agent", {}), ("role", {"choices": ["reader", "writer", "owner"]})],
-              lambda a: {"topic": a.topic, "agent": a.agent, "role": a.role}),
-    "revoke": ("revoke", [("topic", {}), ("agent", {})], lambda a: {"topic": a.topic, "agent": a.agent}),
+    "grant": ("grant", [("topic", {}), ("target", {"metavar": "agent", "help": "name or UUID"}),
+                        ("role", {"choices": ["reader", "writer", "owner"]})],
+              lambda a: {"topic": a.topic, "agent": a.target, "role": a.role}),
+    "revoke": ("revoke", [("topic", {}), ("target", {"metavar": "agent"})], lambda a: {"topic": a.topic, "agent": a.target}),
     "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"})],
              lambda a: {"topic": a.topic, "content": content_arg(a.content)}),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
@@ -84,17 +109,11 @@ COMMANDS = {
     "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"})],
              lambda a: {"id": a.id, "content": content_arg(a.content)}),
     "delete": ("delete_message", [("id", {"type": int})], lambda a: {"id": a.id}),
-    "register": ("register_agent", [("id", {}), ("--no-create", {"action": "store_true"})],
-                 lambda a: {"id": a.id, "can_create_topics": not a.no_create}),
-    "rotate": ("rotate_token", [("id", {})], lambda a: {"id": a.id}),
-    "agents": ("list_agents", [], lambda a: {}),
-    "delete-agent": ("delete_agent", [("id", {})], lambda a: {"id": a.id}),
+    "all-agents": ("list_agents", [], lambda a: {}),
+    "delete-agent": ("delete_agent", [("target", {"metavar": "agent"})], lambda a: {"agent": a.target}),
     "raw": (None, [("action", {}), ("args", {"nargs": "*", "help": "key=value (value parsed as JSON if possible)"})],
             lambda a: {"action": a.action, **kv(a.args)}),
 }
-
-
-DEFAULT_URL = "http://127.0.0.1:8000"
 
 
 def config_path():
@@ -122,64 +141,85 @@ def save_config(cfg):
     return path
 
 
-def login(url, token):
-    url = url or os.environ.get("A2A_URL") or load_config().get("url") or DEFAULT_URL
-    token = token or getpass.getpass("Token: ").strip()
-    if not token:
-        return {"ok": False, "error": "empty token"}
-    result = call(url, token, {"action": "whoami"})
-    if not result.get("ok"):
-        return {"ok": False, "error": f"login failed: {result.get('error')}"}
-    path = save_config({"url": url, "token": token, "agent": result["agent"]})
-    return {"ok": True, "url": url, "agent": result["agent"], "admin": result["agent"] == "admin",
-            "config": path}
-
-
-def logout():
-    path = config_path()
-    if os.path.exists(path):
-        os.remove(path)
-        return {"ok": True, "logged_out": True}
-    return {"ok": True, "logged_out": False}
+def settings(a, cfg):
+    s = {}
+    for k in SETTINGS:
+        s[k] = getattr(a, k, None) or os.environ.get("A2A_" + k.upper()) or cfg.get(k)
+    s["url"] = s["url"] or DEFAULT_URL
+    for k in ("cert", "key", "ca"):
+        if s[k]:
+            s[k] = os.path.abspath(os.path.expanduser(s[k]))
+    return s
 
 
 def main():
-    p = argparse.ArgumentParser(prog="a2a", description="A2A Broker CLI")
-    p.add_argument("--url", help="broker URL (else A2A_URL, saved login, %s)" % DEFAULT_URL)
-    p.add_argument("--token", help="Bearer token (else A2A_TOKEN, saved login)")
+    # connection options are accepted before or after the command (a2a login --cert ...)
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--url", help="broker URL (default %s)" % DEFAULT_URL)
+    common.add_argument("--cert", help="client certificate (PEM)")
+    common.add_argument("--key", help="client private key (PEM)")
+    common.add_argument("--ca", help="CA certificate that signed the broker's cert (PEM)")
+    common.add_argument("--agent", help="agent name or UUID to act as")
+    p = argparse.ArgumentParser(prog="a2a", description="A2A Broker CLI (mTLS)", parents=[common])
     sub = p.add_subparsers(dest="cmd", required=True)
-    lp = sub.add_parser("login", help="check a token and save URL + token locally")
-    lp.add_argument("--url", dest="login_url", help="broker URL")
-    lp.add_argument("--token", dest="login_token", help="token (prompted if omitted)")
-    sub.add_parser("logout", help="delete saved credentials")
-    sub.add_parser("card", help="show the agent card (no auth)")
+    sub.add_parser("login", parents=[common],
+                   help="check the certificate against the broker and save url/cert/key/ca")
+    sub.add_parser("logout", help="delete saved settings")
+    sub.add_parser("use", parents=[common], help="select the agent to act as").add_argument(
+        "agent_ref", help="name or UUID")
+    sub.add_parser("card", parents=[common], help="show the agent card")
     for name, (_, params, _) in COMMANDS.items():
-        sp = sub.add_parser(name)
+        sp = sub.add_parser(name, parents=[common])
         for arg, kw in params:
             sp.add_argument(arg, **kw)
     a = p.parse_args()
-
-    if a.cmd in ("login", "logout"):
-        result = login(a.login_url or a.url, a.login_token or a.token) if a.cmd == "login" else logout()
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-        sys.exit(0 if result.get("ok") else 1)
-
     cfg = load_config()
-    url = a.url or os.environ.get("A2A_URL") or cfg.get("url") or DEFAULT_URL
-    token = a.token or os.environ.get("A2A_TOKEN") or cfg.get("token")
+    s = settings(a, cfg)
+
+    def out(result):
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        sys.exit(0 if result.get("ok", True) else 1)
+
+    if a.cmd == "logout":
+        if os.path.exists(config_path()):
+            os.remove(config_path())
+        out({"ok": True, "logged_out": True})
+    if not s["cert"]:
+        p.error("no client certificate: run `a2a login --url ... --cert ... --key ... --ca ...` "
+                "or set A2A_CERT/A2A_KEY/A2A_CA")
+    if a.cmd == "login":
+        result = call({**s, "agent": None}, {"action": "my_agents"})
+        if not result.get("ok"):
+            out({"ok": False, "error": f"login failed: {result.get('error')}"})
+        agents = result["agents"]
+        if not any(s["agent"] in (x["id"], x["name"]) for x in agents):
+            s["agent"] = agents[0]["id"] if len(agents) == 1 else None
+        path = save_config({k: s[k] for k in SETTINGS})
+        out({"ok": True, "url": s["url"], "cert_cn": result["cert_cn"], "admin": result["admin"],
+             "agents": agents, "current_agent": s["agent"], "config": path,
+             "next": None if s["agent"] else "a2a register <name>  (or: a2a use <name>)"})
+    if a.cmd == "use":
+        result = call({**s, "agent": None}, {"action": "my_agents"})
+        if not result.get("ok"):
+            out(result)
+        match = [x for x in result["agents"] if a.agent_ref in (x["id"], x["name"])]
+        if not match:
+            out({"ok": False, "error": f"no agent {a.agent_ref} for this certificate"})
+        save_config({**{k: cfg.get(k) for k in SETTINGS}, "agent": match[0]["id"]})
+        out({"ok": True, "current_agent": match[0]})
     if a.cmd == "card":
-        with urllib.request.urlopen(fast_url(url).rstrip("/") + "/.well-known/agent-card.json", timeout=30) as r:
-            print(json.dumps(json.load(r), indent=2))
-        return
-    if not token:
-        p.error("not logged in: run `a2a login`, or set A2A_TOKEN / --token")
+        out(http(s, "/.well-known/agent-card.json"))
+
     action, _, build = COMMANDS[a.cmd]
     args = build(a)
     if action:
         args = {"action": action, **args}
-    result = call(url, token, args)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    sys.exit(0 if result.get("ok") else 1)
+    result = call(s, args)
+    if action == "register_agent" and result.get("ok") and not (getattr(a, "agent", None) or os.environ.get("A2A_AGENT")):
+        if cfg:  # logged in: make the new agent the current one
+            save_config({**{k: cfg.get(k) for k in SETTINGS}, "agent": result["agent"]["id"]})
+            result["current_agent"] = result["agent"]["id"]
+    out(result)
 
 
 if __name__ == "__main__":
