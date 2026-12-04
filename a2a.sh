@@ -21,6 +21,7 @@ Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--defaul
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
 Messages:  post <topic> <text|-> | read <topic> [--after ID] [--limit N] | get <id>
+           watch <topic> [--after ID] [--exec CMD]   (JSON line per new event; CMD gets it on stdin)
            edit <id> <text|-> | delete <id>
 Admin:     all-agents | delete-agent <agent>
 Other:     raw <action> [key=value ...]   (value parsed as JSON if valid, else string)
@@ -94,6 +95,39 @@ call() {
 uuid() {
   if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
   else od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'; fi
+}
+
+# watch <topic> <after-or-empty> <exec-or-empty>: SSE stream -> one JSON line per event, auto-reconnect
+watch() {
+  local topic=$1 last=$2 exec_cmd=$3 first=1 delay=1 args body line ev ok kind hdr=()
+  [ -n "$AGENT" ] && hdr=(-H "X-A2A-Agent: $AGENT")
+  while true; do
+    args=$(jq -nc --arg t "$topic" --arg a "$last" '{action:"watch_topic", topic:$t}
+      + (if $a == "" then {} else {after_id:($a|tonumber)} end)')
+    body=$(jq -nc --argjson args "$args" --arg mid "$(uuid)" \
+      '{jsonrpc:"2.0", id:$mid, method:"SendStreamingMessage",
+        params:{message:{messageId:$mid, role:"ROLE_USER", parts:[{data:$args, mediaType:"application/json"}]}}}')
+    while IFS= read -r line; do
+      line=${line%$'\r'}
+      [ "${line#data: }" != "$line" ] || continue
+      ev=$(jq -c 'if .result then .result.message.parts[0].data else {ok:false, error:.error.message} end' \
+        <<<"${line#data: }") || continue
+      ok=$(jq -r .ok <<<"$ev"); kind=$(jq -r '.event // ""' <<<"$ev")
+      if [ "$kind" = "subscribed" ] && [ $first -eq 0 ]; then continue; fi
+      printf '%s\n' "$ev"
+      [ "$ok" = "true" ] || exit 1
+      first=0 delay=1
+      case "$kind" in
+        message_posted) last=$(jq -r .message.id <<<"$ev") ;;
+        subscribed) [ -n "$last" ] || last=$(jq -r '.last_id // 0' <<<"$ev") ;;
+      esac
+      if [ -n "$exec_cmd" ] && [ "$kind" != "subscribed" ]; then printf '%s\n' "$ev" | bash -c "$exec_cmd"; fi
+    done < <(curl_tls -N --max-time 0 -X POST "$URL/" -H "Content-Type: application/json" -H "A2A-Version: 1.0" \
+               -H "Accept: text/event-stream" "${hdr[@]+"${hdr[@]}"}" --data-binary "$body" 2>/dev/null)
+    [ $first -eq 0 ] || die "cannot watch $topic at $URL"
+    echo "{\"ok\":true,\"event\":\"reconnecting\",\"in_seconds\":$delay}" >&2
+    sleep "$delay"; delay=$(( delay < 30 ? delay * 2 : 30 ))
+  done
 }
 
 content() { if [ "$1" = "-" ]; then cat; else printf '%s' "$1"; fi; }
@@ -181,6 +215,16 @@ case "$CMD" in
       esac
     done
     act read_messages --arg t "$topic" --argjson a "$after" --argjson l "$limit" '{topic:$t, after_id:$a, limit:$l}' ;;
+  watch)
+    need $# 1; topic=$1; shift; after= exec_cmd=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --after) after=$2; shift 2 ;;
+        --exec) exec_cmd=$2; shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    watch "$topic" "$after" "$exec_cmd" ;;
   get)          need $# 1; act read_message --argjson i "$1" '{id:$i}' ;;
   edit)         need $# 2; act edit_message --argjson i "$1" --arg c "$(content "$2")" '{id:$i, content:$c}' ;;
   delete)       need $# 1; act delete_message --argjson i "$1" '{id:$i}' ;;

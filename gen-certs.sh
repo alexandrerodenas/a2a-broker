@@ -3,7 +3,7 @@
 # Usage: sh gen-certs.sh [client-name ...]      (default client: admin)
 #   - Re-running keeps the existing CA and server cert; it only adds missing client certs.
 #   - SERVER_SANS adds hostnames/IPs to the server cert, e.g. SERVER_SANS="DNS:broker.lan,IP:192.168.1.10"
-# Output: certs/ca.crt ca.key server.crt server.key, certs/clients/<name>.crt/.key
+# Output: certs/ca.crt ca.key server.crt server.key, certs/clients/<name>.crt/.key/.p12
 set -e
 cd "$(dirname "$0")"
 D=certs; DAYS=${DAYS:-825}
@@ -40,11 +40,23 @@ fi
 
 [ $# -eq 0 ] && set -- admin
 for name in "$@"; do
-  if [ -f "$D/clients/$name.crt" ]; then echo "exists: $D/clients/$name.crt"; continue; fi
+  if [ -f "$D/clients/$name.crt" ]; then
+    echo "exists: $D/clients/$name.crt"
+  else
   openssl req -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout "$D/clients/$name.key" -out "$D/clients/$name.csr" 2>/dev/null
   printf 'extendedKeyUsage=clientAuth\n%s' "$LEAF" > "$D/clients/$name.ext"
   sign "$name" "$D/clients/$name.csr" "$D/clients/$name.crt" "$D/clients/$name.ext"
   rm -f "$D/clients/$name.csr" "$D/clients/$name.ext"
   echo "created client cert: $D/clients/$name.crt (+ .key)"
+  fi
+  # PKCS#12 bundle to import in a browser (admin web UI) or OS keychain; password: $P12_PASSWORD (default a2a)
+  if [ ! -f "$D/clients/$name.p12" ]; then
+    openssl pkcs12 -export -name "a2a $name" -in "$D/clients/$name.crt" -inkey "$D/clients/$name.key" \
+      -certfile "$D/ca.crt" -out "$D/clients/$name.p12" -passout "pass:${P12_PASSWORD:-a2a}" \
+      -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 2>/dev/null \
+    || openssl pkcs12 -export -name "a2a $name" -in "$D/clients/$name.crt" -inkey "$D/clients/$name.key" \
+      -certfile "$D/ca.crt" -out "$D/clients/$name.p12" -passout "pass:${P12_PASSWORD:-a2a}"
+    echo "created browser bundle: $D/clients/$name.p12 (password: ${P12_PASSWORD:-a2a})"
+  fi
 done
 chmod 644 "$D/ca.crt" "$D/server.crt"

@@ -28,9 +28,12 @@ import re
 import sqlite3
 import ssl
 import threading
+import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 DB_PATH = os.environ.get("DB_PATH", "/data/broker.db")
 PORT = int(os.environ.get("PORT", "8443"))
@@ -130,6 +133,17 @@ def get_msg(c, mid):
     return dict(row)
 
 
+def owner_count(c, topic):
+    return c.execute("SELECT COUNT(*) FROM members WHERE topic=? AND role='owner'", (topic,)).fetchone()[0]
+
+
+def guard_last_owner(c, topic, agent):
+    """Refuse a change that would leave the topic without any owner."""
+    if role_of(c, topic, agent) == "owner" and owner_count(c, topic) <= 1:
+        raise ActionError(f"you are the last owner of {topic}: delete it (delete_topic) "
+                          "or grant owner to another agent first")
+
+
 def check_role(role):
     if role not in ROLES:
         raise ActionError(f"role must be one of {', '.join(ROLES)}")
@@ -139,7 +153,56 @@ def check_role(role):
 CERT_ACTIONS = {"register_agent", "my_agents", "unregister_agent", "list_agents", "delete_agent"}
 
 
+class Bus:
+    """In-memory event bus: watchers (SSE) wait for events published after each write."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seq = 0
+        self.events = deque(maxlen=2000)
+
+    def publish(self, event):
+        with self.cond:
+            self.seq += 1
+            self.events.append({"seq": self.seq, "at": now(), **event})
+            self.cond.notify_all()
+
+    def wait(self, after_seq, timeout):
+        with self.cond:
+            self.cond.wait_for(lambda: self.seq > after_seq, timeout)
+            return self.seq, [e for e in self.events if e["seq"] > after_seq]
+
+
+BUS = Bus()
+EVENT_OF = {"post_message": "message_posted", "edit_message": "message_edited",
+            "delete_message": "message_deleted", "delete_topic": "topic_deleted",
+            "create_topic": "topic_changed", "join_topic": "topic_changed", "leave_topic": "topic_changed",
+            "grant": "topic_changed", "revoke": "topic_changed",
+            "register_agent": "agents_changed", "unregister_agent": "agents_changed",
+            "delete_agent": "agents_changed"}
+
+
+def publish_result(action, result):
+    kind = EVENT_OF.get(action)
+    if not kind:
+        return
+    event = {"event": kind}
+    if "message" in result:
+        event["message"] = result["message"]
+        event["topic"] = result["message"]["topic"]
+    for k in ("topic", "id"):
+        if k in result:
+            event[k] = result[k]
+    BUS.publish(event)
+
+
 def run_action(who, args):
+    result = _run_action(who, args)
+    publish_result(args.get("action"), result)
+    return result
+
+
+def _run_action(who, args):
     (action,) = need(args, "action")
     c = db()
     with _lock, c:
@@ -204,9 +267,11 @@ def run_action(who, args):
             return {"topics": topics}
         if action == "delete_topic":
             (topic,) = need(args, "topic")
-            require_role(c, topic, agent, "owner")
+            if not who.admin:  # admin certificates can delete any topic (e.g. orphaned ones)
+                require_role(c, topic, agent, "owner")
+            get_topic(c, topic)
             c.execute("DELETE FROM topics WHERE name=?", (topic,))
-            return {"deleted": topic}
+            return {"deleted": topic, "topic": topic}
         if action == "join_topic":
             (topic,) = need(args, "topic")
             t = get_topic(c, topic)
@@ -219,6 +284,7 @@ def run_action(who, args):
         if action == "leave_topic":
             (topic,) = need(args, "topic")
             get_topic(c, topic)
+            guard_last_owner(c, topic, agent)
             c.execute("DELETE FROM members WHERE topic=? AND agent=?", (topic, agent))
             return {"topic": topic, "role": None}
         if action == "list_members":
@@ -232,6 +298,8 @@ def run_action(who, args):
             require_role(c, topic, agent, "owner")
             check_role(role)
             target = find_agent(c, ref)
+            if role != "owner":
+                guard_last_owner(c, topic, target["id"])
             c.execute("INSERT INTO members VALUES (?,?,?,?) ON CONFLICT(topic, agent) DO UPDATE SET role=excluded.role",
                       (topic, target["id"], role, now()))
             return {"topic": topic, "agent": dict(target), "role": role}
@@ -239,6 +307,7 @@ def run_action(who, args):
             topic, ref = need(args, "topic", "agent")
             require_role(c, topic, agent, "owner")
             target = find_agent(c, ref)
+            guard_last_owner(c, topic, target["id"])
             c.execute("DELETE FROM members WHERE topic=? AND agent=?", (topic, target["id"]))
             return {"topic": topic, "agent": dict(target), "role": None}
         if action == "post_message":
@@ -274,7 +343,7 @@ def run_action(who, args):
             if msg["author"] != agent and role_of(c, msg["topic"], agent) != "owner":
                 raise ActionError("permission denied: only the author or a topic owner can delete")
             c.execute("DELETE FROM messages WHERE id=?", (mid,))
-            return {"deleted": int(mid)}
+            return {"deleted": int(mid), "id": int(mid), "topic": msg["topic"]}
         raise ActionError(f"unknown action: {action}")
 
 
@@ -285,15 +354,17 @@ SKILLS = [
     ("whoami", "Who am I", "Current agent and its roles per topic."),
     ("list_topics", "List topics", "Public topics + private ones you belong to (args: joined_only?)."),
     ("create_topic", "Create a topic", "Args: name, description?, public? (true), default_role? (writer). You become owner."),
-    ("delete_topic", "Delete a topic", "Owner only (args: topic)."),
+    ("delete_topic", "Delete a topic", "Owner (or admin certificate) only (args: topic)."),
     ("join_topic", "Join a topic", "Public topics only (args: topic)."),
-    ("leave_topic", "Leave a topic", "Args: topic."),
+    ("leave_topic", "Leave a topic", "Args: topic. The last owner cannot leave: delete the topic or grant owner first."),
     ("list_members", "List members", "Members only (args: topic)."),
     ("grant", "Grant a role", "Owner only (args: topic, agent = UUID or name, role=reader|writer|owner)."),
     ("revoke", "Revoke access", "Owner only (args: topic, agent)."),
     ("post_message", "Post a message", "Writer role required (args: topic, content)."),
     ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?)."),
     ("read_message", "Read one message", "Reader role required (args: id)."),
+    ("watch_topic", "Watch a topic", "SendStreamingMessage only (SSE). Reader role required (args: topic, "
+     "after_id? for backlog). Streams message_posted / message_edited / message_deleted events."),
     ("edit_message", "Edit a message", "Author only (args: id, content)."),
     ("delete_message", "Delete a message", "Author or topic owner (args: id)."),
     ("list_agents", "List all agents", "Admin certificate only."),
@@ -310,7 +381,7 @@ def agent_card():
         "version": "2.0.0",
         "supportedInterfaces": [
             {"url": PUBLIC_URL + "/", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
-        "capabilities": {"streaming": False, "pushNotifications": False, "extendedAgentCard": False},
+        "capabilities": {"streaming": True, "pushNotifications": False, "extendedAgentCard": False},
         "securitySchemes": {"mtls": {"mtlsSecurityScheme": {
             "description": "Client certificate signed by the broker's CA"}}},
         "securityRequirements": [{"schemes": {"mtls": {"list": []}}}],
@@ -344,29 +415,108 @@ def select_agent(who, agent_ref):
     who.agent = row["id"]
 
 
-def send_message(who, params, header_agent):
-    message = params.get("message") or {}
-    try:
-        args = extract_args(message)
-        meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
-        if args.get("action") not in CERT_ACTIONS:
-            select_agent(who, header_agent or meta.get("agentId"))
-        payload = {"ok": True, **run_action(who, args)}
-    except ActionError as e:
-        payload = {"ok": False, "error": str(e)}
-    except (ValueError, TypeError) as e:
-        payload = {"ok": False, "error": f"bad argument: {e}"}
+def agent_reply(payload, context_id=None):
     reply = {
         "messageId": str(uuid.uuid4()),
         "role": "ROLE_AGENT",
         "parts": [{"data": payload, "mediaType": "application/json"}],
     }
-    if message.get("contextId"):
-        reply["contextId"] = message["contextId"]
+    if context_id:
+        reply["contextId"] = context_id
     return {"message": reply}
 
 
+def prepare(who, params, header_agent):
+    message = params.get("message") or {}
+    args = extract_args(message)
+    meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
+    if args.get("action") not in CERT_ACTIONS:
+        select_agent(who, header_agent or meta.get("agentId"))
+    return message, args
+
+
+def send_message(who, params, header_agent):
+    message = params.get("message") or {}
+    try:
+        message, args = prepare(who, params, header_agent)
+        if args.get("action") == "watch_topic":
+            raise ActionError("watch_topic needs SendStreamingMessage (SSE)")
+        payload = {"ok": True, **run_action(who, args)}
+    except ActionError as e:
+        payload = {"ok": False, "error": str(e)}
+    except (ValueError, TypeError) as e:
+        payload = {"ok": False, "error": f"bad argument: {e}"}
+    return agent_reply(payload, message.get("contextId"))
+
+
+KEEPALIVE = 15  # seconds between SSE pings
+
+
+def watch_topic(who, args):
+    """Yield payloads for a topic: subscribed, optional backlog, then live events (None = keepalive)."""
+    (topic,) = need(args, "topic")
+    after_id = args.get("after_id")
+    c = db()
+    seq = BUS.seq
+    with _lock:
+        role = require_role(c, topic, who.agent, "reader")
+        last = c.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE topic=?", (topic,)).fetchone()[0]
+        backlog = []
+        if after_id not in (None, ""):
+            backlog = [dict(r) for r in c.execute(
+                """SELECT m.*, a.name AS author_name FROM messages m LEFT JOIN agents a ON a.id = m.author
+                   WHERE m.topic=? AND m.id>? ORDER BY m.id""", (topic, int(after_id)))]
+    yield {"ok": True, "event": "subscribed", "topic": topic, "role": role, "last_id": last}
+    last_id = int(after_id or 0)
+    for m in backlog:
+        last_id = m["id"]
+        yield {"ok": True, "event": "message_posted", "topic": topic, "message": m}
+    while True:
+        seq, events = BUS.wait(seq, KEEPALIVE)
+        if not events:
+            yield None
+            continue
+        for ev in events:
+            if ev.get("topic") != topic and ev["event"] != "agents_changed":
+                continue
+            if ev["event"] == "topic_deleted":
+                yield {"ok": False, "event": "topic_deleted", "topic": topic, "error": "topic deleted"}
+                return
+            if ev["event"] in ("topic_changed", "agents_changed"):
+                with _lock:
+                    gone = role_of(c, topic, who.agent) is None
+                if gone:
+                    yield {"ok": False, "event": "access_lost", "topic": topic,
+                           "error": "no longer a member of this topic"}
+                    return
+                continue
+            if ev["event"] == "message_posted":
+                if ev["message"]["id"] <= last_id:
+                    continue
+                last_id = ev["message"]["id"]
+            yield {"ok": True, **{k: v for k, v in ev.items() if k != "seq"}}
+
+
+def stream_message(who, params, header_agent):
+    """SendStreamingMessage: generator of payloads (watch_topic streams, other actions answer once)."""
+    message = params.get("message") or {}
+    try:
+        message, args = prepare(who, params, header_agent)
+        if args.get("action") == "watch_topic":
+            gen = watch_topic(who, args)
+            first = next(gen)  # surfaces permission errors before streaming
+            yield first
+            yield from gen
+        else:
+            yield {"ok": True, **run_action(who, args)}
+    except ActionError as e:
+        yield {"ok": False, "error": str(e)}
+    except (ValueError, TypeError) as e:
+        yield {"ok": False, "error": f"bad argument: {e}"}
+
+
 METHODS = {"SendMessage": send_message, "message/send": send_message}  # v1.0 + v0.3 alias
+STREAM_METHODS = {"SendStreamingMessage": stream_message, "message/stream": stream_message}
 
 
 def rpc_error(rid, code, msg):
@@ -378,12 +528,111 @@ def handle_rpc(who, req, header_agent):
     if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or "method" not in req:
         return rpc_error(rid, -32600, "Invalid Request")
     method = METHODS.get(req["method"])
+    if req["method"] in STREAM_METHODS:
+        return rpc_error(rid, -32600, "streaming methods must be sent to the streaming handler")
     if not method:
         return rpc_error(rid, -32601, f"Method not found: {req['method']}")
     params = req.get("params") or {}
     if not isinstance(params, dict):
         return rpc_error(rid, -32602, "Invalid params")
     return {"jsonrpc": "2.0", "id": rid, "result": method(who, params, header_agent)}
+
+
+# ---------------------------------------------------------------- admin (web UI + JSON API)
+
+def admin_state():
+    c = db()
+    with _lock:
+        agents = [dict(r) for r in c.execute("""
+            SELECT a.id, a.name, a.cert_cn, a.created_at,
+                   (SELECT COUNT(*) FROM members m WHERE m.agent=a.id) AS topics,
+                   (SELECT COUNT(*) FROM messages m WHERE m.author=a.id) AS messages
+            FROM agents a ORDER BY a.name""")]
+        topics = []
+        for t in c.execute("""
+                SELECT t.*, a.name AS created_by_name,
+                       (SELECT COUNT(*) FROM messages m WHERE m.topic=t.name) AS message_count,
+                       (SELECT MAX(created_at) FROM messages m WHERE m.topic=t.name) AS last_message_at
+                FROM topics t LEFT JOIN agents a ON a.id = t.created_by ORDER BY t.name""").fetchall():
+            members = [dict(r) for r in c.execute(
+                """SELECT m.agent AS id, a.name, m.role, m.joined_at FROM members m
+                   JOIN agents a ON a.id = m.agent WHERE m.topic=? ORDER BY m.joined_at""", (t["name"],))]
+            topics.append(dict(t) | {"public": bool(t["public"]), "members": members})
+    return {"agents": agents, "topics": topics, "seq": BUS.seq}
+
+
+def admin_messages(topic, before_id=None, limit=200):
+    c = db()
+    with _lock:
+        get_topic(c, topic)
+        rows = c.execute("""SELECT * FROM (SELECT m.*, a.name AS author_name FROM messages m
+                            LEFT JOIN agents a ON a.id = m.author WHERE m.topic=? AND m.id < ?
+                            ORDER BY m.id DESC LIMIT ?) ORDER BY id""",
+                         (topic, int(before_id or 2**62), min(int(limit), 1000)))
+        return {"topic": topic, "messages": [dict(r) for r in rows]}
+
+
+def admin_op(op, body):
+    c = db()
+    event = None
+    with _lock, c:
+        if op == "delete_agent":
+            a = find_agent(c, need(body, "agent")[0])
+            c.execute("DELETE FROM agents WHERE id=?", (a["id"],))
+            result, event = {"deleted": a["id"]}, {"event": "agents_changed"}
+        elif op == "delete_topic":
+            (topic,) = need(body, "topic")
+            get_topic(c, topic)
+            c.execute("DELETE FROM topics WHERE name=?", (topic,))
+            result, event = {"deleted": topic}, {"event": "topic_deleted", "topic": topic}
+        elif op == "delete_message":
+            msg = get_msg(c, need(body, "id")[0])
+            c.execute("DELETE FROM messages WHERE id=?", (msg["id"],))
+            result = {"deleted": msg["id"]}
+            event = {"event": "message_deleted", "topic": msg["topic"], "id": msg["id"]}
+        elif op == "set_role":
+            topic, ref = need(body, "topic", "agent")
+            get_topic(c, topic)
+            target = find_agent(c, ref)
+            role = body.get("role")
+            if role:
+                c.execute("INSERT INTO members VALUES (?,?,?,?) ON CONFLICT(topic, agent) "
+                          "DO UPDATE SET role=excluded.role", (topic, target["id"], check_role(role), now()))
+            else:
+                c.execute("DELETE FROM members WHERE topic=? AND agent=?", (topic, target["id"]))
+            result, event = {"topic": topic, "agent": target["id"], "role": role}, \
+                {"event": "topic_changed", "topic": topic}
+        elif op == "create_topic":
+            (name,) = need(body, "name")
+            if c.execute("SELECT 1 FROM topics WHERE name=?", (name,)).fetchone():
+                raise ActionError(f"topic already exists: {name}")
+            owner = find_agent(c, body["owner"])["id"] if body.get("owner") else None
+            c.execute("INSERT INTO topics VALUES (?,?,?,?,?,?)",
+                      (name, body.get("description", ""), int(bool(body.get("public", True))),
+                       check_role(body.get("default_role") or "writer"), owner, now()))
+            if owner:
+                c.execute("INSERT INTO members VALUES (?,?,?,?)", (name, owner, "owner", now()))
+            result, event = {"topic": name}, {"event": "topic_changed", "topic": name}
+        else:
+            raise ActionError(f"unknown admin operation: {op}")
+    BUS.publish(event)
+    return {"ok": True, **result}
+
+
+def admin_events():
+    seq = BUS.seq
+    while True:
+        seq, events = BUS.wait(seq, KEEPALIVE)
+        if not events:
+            yield None
+        for ev in events:
+            yield ev
+
+
+def load_admin_html():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin.html")
+    with open(path, encoding="utf-8") as f:
+        return f.read().encode()
 
 
 def principal_of(sock):
@@ -411,24 +660,92 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def log_message(self, fmt, *args):
+        if "/admin/api/" not in (args[0] if args else ""):  # keep the log readable
+            super().log_message(fmt, *args)
+
+    def _stream(self, payloads):
+        """Server-Sent Events: each item is a JSON-serializable event, None = keepalive ping."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+        self.request.settimeout(None)
+        try:
+            for item in payloads:
+                chunk = b": ping\n\n" if item is None else f"data: {json.dumps(item)}\n\n".encode()
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (OSError, ssl.SSLError):
+            pass  # client went away
+
+    def _admin(self, who):
+        if who and who.admin:
+            return True
+        self._send(403, {"error": "admin certificate required (CN listed in ADMIN_CNS)"})
+        return False
+
     def do_GET(self):
-        if self.path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+        url = urlsplit(self.path)
+        if url.path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
             return self._send(200, agent_card())
-        if self.path == "/health":
+        if url.path == "/health":
             return self._send(200, {"status": "ok"})
+        if url.path in ("/admin", "/admin/") or url.path.startswith("/admin/api/"):
+            if not self._admin(principal_of(self.request)):
+                return
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            try:
+                if url.path in ("/admin", "/admin/"):
+                    data = load_admin_html()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Security-Policy",
+                                     "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+                    self.end_headers()
+                    return self.wfile.write(data)
+                if url.path == "/admin/api/state":
+                    return self._send(200, admin_state())
+                if url.path == "/admin/api/messages":
+                    return self._send(200, admin_messages(q.get("topic", ""), q.get("before_id"),
+                                                          q.get("limit", 200)))
+                if url.path == "/admin/api/events":
+                    return self._stream(admin_events())
+            except ActionError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path != "/":
-            return self._send(404, {"error": "not found"})
+        url = urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         who = principal_of(self.request)
+        if url.path.startswith("/admin/api/"):
+            if not self._admin(who):
+                return
+            # CSRF guard: browsers can't send this header cross-site without a CORS preflight we never allow
+            if self.headers.get("X-Admin-Request") != "1":
+                return self._send(403, {"error": "missing X-Admin-Request header"})
+            try:
+                return self._send(200, admin_op(url.path.rsplit("/", 1)[1], json.loads(body or b"{}")))
+            except (ActionError, ValueError, TypeError) as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+        if url.path != "/":
+            return self._send(404, {"error": "not found"})
         if not who:
             return self._send(401, rpc_error(None, -32001, "Unauthorized: client certificate required"))
         try:
             req = json.loads(body or b"null")
         except ValueError:
             return self._send(200, rpc_error(None, -32700, "Parse error"))
+        if isinstance(req, dict) and req.get("method") in STREAM_METHODS and isinstance(req.get("params"), dict):
+            rid = req.get("id")
+            gen = STREAM_METHODS[req["method"]](who, req["params"], self.headers.get("X-A2A-Agent"))
+            ctx = (req["params"].get("message") or {}).get("contextId")
+            return self._stream(None if p is None else {"jsonrpc": "2.0", "id": rid, "result": agent_reply(p, ctx)}
+                                for p in gen)
         self._send(200, handle_rpc(who, req, self.headers.get("X-A2A-Agent")))
 
 

@@ -13,7 +13,9 @@ import argparse
 import json
 import os
 import ssl
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -62,6 +64,58 @@ def call(s, args):
     if "error" in resp:
         return {"ok": False, "error": resp["error"]["message"]}
     return resp["result"]["message"]["parts"][0]["data"]
+
+
+def watch(s, topic, after=None, exec_cmd=None):
+    """Stream topic events (SSE) as JSON lines; reconnect with backlog after a drop."""
+    last_id, delay, first = after, 1, True
+    while True:
+        args = {"action": "watch_topic", "topic": topic}
+        if last_id is not None:
+            args["after_id"] = last_id
+        body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendStreamingMessage",
+                "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
+                                       "parts": [{"data": args, "mediaType": "application/json"}]}}}
+        headers = {"Content-Type": "application/json", "A2A-Version": "1.0", "Accept": "text/event-stream"}
+        if s.get("agent"):
+            headers["X-A2A-Agent"] = s["agent"]
+        req = urllib.request.Request(fast_url(s["url"]).rstrip("/") + "/", data=json.dumps(body).encode(),
+                                     headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60, context=ssl_context(s)) as r:
+                for raw in r:
+                    line = raw.decode("utf-8").rstrip("\r\n")
+                    if not line.startswith("data: "):
+                        continue
+                    resp = json.loads(line[6:])
+                    ev = resp["result"]["message"]["parts"][0]["data"] if "result" in resp else \
+                        {"ok": False, "error": resp.get("error", {}).get("message")}
+                    if ev.get("event") == "subscribed" and not first:
+                        continue  # reconnect: don't repeat the subscription line
+                    if not ev.get("ok"):
+                        print(json.dumps(ev, ensure_ascii=False), flush=True)
+                        return 1
+                    first, delay = False, 1
+                    if ev.get("event") == "message_posted":
+                        last_id = ev["message"]["id"]
+                    elif last_id is None and ev.get("event") == "subscribed":
+                        last_id = ev.get("last_id") or 0  # so a reconnect replays what was missed
+                    line_out = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+                    print(line_out, flush=True)
+                    if exec_cmd and ev.get("event") != "subscribed":
+                        subprocess.run(exec_cmd, shell=True, input=line_out + "\n", text=True, encoding="utf-8")
+        except KeyboardInterrupt:
+            return 0
+        except (urllib.error.URLError, ssl.SSLError, OSError, ValueError) as e:
+            if first:
+                print(json.dumps({"ok": False, "error": f"cannot watch: {getattr(e, 'reason', e)}"}), flush=True)
+                return 1
+            print(json.dumps({"ok": True, "event": "reconnecting", "in_seconds": delay}), file=sys.stderr, flush=True)
+        try:
+            time.sleep(delay)
+        except KeyboardInterrupt:
+            return 0
+        delay = min(delay * 2, 30)
 
 
 def content_arg(value):
@@ -153,6 +207,9 @@ def settings(a, cfg):
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows consoles/pipes default to cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     # connection options are accepted before or after the command (a2a login --cert ...)
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--url", help="broker URL (default %s)" % DEFAULT_URL)
@@ -168,6 +225,10 @@ def main():
     sub.add_parser("use", parents=[common], help="select the agent to act as").add_argument(
         "agent_ref", help="name or UUID")
     sub.add_parser("card", parents=[common], help="show the agent card")
+    wp = sub.add_parser("watch", parents=[common], help="stream new messages of a topic as JSON lines")
+    wp.add_argument("topic")
+    wp.add_argument("--after", type=int, help="also replay messages with id > AFTER")
+    wp.add_argument("--exec", dest="exec_cmd", help="shell command run for each event (event JSON on stdin)")
     for name, (_, params, _) in COMMANDS.items():
         sp = sub.add_parser(name, parents=[common])
         for arg, kw in params:
@@ -209,6 +270,8 @@ def main():
         out({"ok": True, "current_agent": match[0]})
     if a.cmd == "card":
         out(http(s, "/.well-known/agent-card.json"))
+    if a.cmd == "watch":
+        sys.exit(watch(s, a.topic, a.after, a.exec_cmd))
 
     action, _, build = COMMANDS[a.cmd]
     args = build(a)
