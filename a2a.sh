@@ -15,6 +15,8 @@ usage() {
   cat <<'EOF'
 usage: a2a.sh [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|UUID] <command> [args]
 
+Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--wait] | enroll-status [name] [--wait]
+           (get a client certificate signed by the broker after admin approval; needs openssl)
 Session:   login | logout | use <agent> | card
 Agents:    register <name> | agents | unregister <agent> | whoami
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
@@ -31,6 +33,7 @@ EOF
 die() { jq -n --arg e "$1" '{ok:false, error:$e}'; exit 1; }
 need() { [ "$1" -ge "$2" ] || { usage >&2; exit 2; }; }
 
+OPT_CAFP= OPT_WAIT=
 for bin in curl jq; do
   command -v "$bin" >/dev/null || { echo "a2a.sh: $bin is required" >&2; exit 2; }
 done
@@ -45,6 +48,8 @@ while [ $# -gt 0 ]; do
     --key) OPT_KEY=$2; shift 2 ;;
     --ca) OPT_CA=$2; shift 2 ;;
     --agent) OPT_AGENT=$2; shift 2 ;;
+    --ca-fingerprint) OPT_CAFP=$2; shift 2 ;;
+    --wait) OPT_WAIT=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) ARGS+=("$1"); shift ;;
   esac
@@ -145,6 +150,86 @@ act() { # act <action> [jq --arg/--argjson pairs...] <jq object template for ext
   args=$(jq -nc --arg action "$action" "$@" "{action:\$action} + ($tmpl)")
   out "$(call "$AGENT" "$args")"
 }
+
+# ---------------------------------------------------------------- certificate enrollment
+enroll_dir() { echo "$(dirname "$CONFIG")/certs/$1"; }
+fp_of() { openssl x509 -in "$1" -noout -fingerprint -sha256 | sed 's/^.*=//' | tr 'a-f' 'A-F'; }
+norm() { tr -d ': ' <<<"$1" | tr 'a-f' 'A-F'; }
+
+enroll() { # name
+  local name=$1 d r fp
+  command -v openssl >/dev/null || die "enroll needs openssl"
+  [ -n "$OPT_URL" ] || [ -n "${A2A_URL:-}" ] || die "enroll needs --url (the broker address)"
+  d=$(enroll_dir "$name")
+  [ ! -f "$d/enrollment.json" ] || die "an enrollment for $name already exists in $d: run \`a2a.sh enroll-status $name\` (or delete that folder)"
+  mkdir -p "$d"; chmod 700 "$d"
+  if [ -n "$CA" ]; then
+    cp "$CA" "$d/ca.crt"
+  else
+    curl -sSk --max-time 30 "$URL/ca.crt" -o "$d/ca.crt" 2>/dev/null || die "cannot reach $URL"
+    fp=$(fp_of "$d/ca.crt") || die "invalid CA certificate from $URL"
+    if [ -n "$OPT_CAFP" ]; then
+      [ "$(norm "$OPT_CAFP")" = "$(norm "$fp")" ] || { rm -f "$d/ca.crt"; die "CA fingerprint mismatch ($fp): do NOT trust this broker"; }
+    else
+      printf 'Broker CA fingerprint (SHA-256):\n  %s\nCheck it with the broker admin (admin UI or broker logs).\n' "$fp" >&2
+      [ -t 0 ] || { rm -f "$d/ca.crt"; die "cannot confirm the CA fingerprint without a terminal: pass --ca-fingerprint or --ca"; }
+      read -r -p "Trust this CA? [y/N] " ans
+      case "$ans" in y|Y|yes) ;; *) rm -f "$d/ca.crt"; die "CA not trusted" ;; esac
+    fi
+  fi
+  (umask 077; openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout "$d/client.key" -out "$d/client.csr" 2>/dev/null) \
+    || die "openssl could not create the key"
+  r=$(curl -sS --max-time 30 --cacert "$d/ca.crt" -X POST "$URL/enroll" -H "Content-Type: application/json" \
+        --data-binary "$(jq -n --arg n "$name" --rawfile c "$d/client.csr" '{name:$n, csr:$c}')" 2>&1) \
+    || { rm -f "$d/client.key" "$d/client.csr"; die "cannot reach $URL: $r"; }
+  if [ "$(jq -r .ok <<<"$r" 2>/dev/null)" != "true" ]; then
+    rm -f "$d/client.key" "$d/client.csr"; out "$r"
+  fi
+  (umask 077; jq --arg url "$URL" --arg n "$name" '{url:$url, name:$n, request_id, secret, code}' <<<"$r" > "$d/enrollment.json")
+  if [ -n "$OPT_WAIT" ]; then
+    jq -c '{ok, status, code, next:"give this code to the broker admin; waiting for approval..."}' <<<"$r" >&2
+    enroll_status "$name"
+  fi
+  out "$(jq --arg n "$name" '{ok, status, name:$n, code, request_id,
+    next:("give the code to the broker admin, then run: a2a.sh enroll-status " + $n + " --wait")}' <<<"$r")"
+}
+
+enroll_status() { # [name]
+  local name=${1:-} d st r who ag states
+  if [ -z "$name" ]; then
+    states=$(ls -d "$(dirname "$CONFIG")"/certs/*/enrollment.json 2>/dev/null)
+    [ -n "$states" ] || die "no enrollment found"
+    [ "$(wc -l <<<"$states")" -eq 1 ] || die "pass the name of the enrollment"
+    name=$(basename "$(dirname "$states")")
+  fi
+  d=$(enroll_dir "$name"); st="$d/enrollment.json"
+  [ -f "$st" ] || die "no enrollment for $name"
+  local url; url=$(jq -r .url "$st")
+  while true; do
+    r=$(curl -sS --max-time 30 --cacert "$d/ca.crt" -H "X-Enroll-Secret: $(jq -r .secret "$st")" \
+          "$url/enroll/$(jq -r .request_id "$st")" 2>&1) || die "cannot reach $url: $r"
+    [ "$(jq -r .ok <<<"$r")" = "true" ] || out "$r"
+    [ "$(jq -r .status <<<"$r")" = "pending" ] && [ -n "$OPT_WAIT" ] || break
+    sleep 5
+  done
+  case "$(jq -r .status <<<"$r")" in
+    pending) out "$(jq --arg n "$name" '{ok:true, status, code, next:("a2a.sh enroll-status " + $n + " --wait")}' <<<"$r")" ;;
+    rejected|revoked) out "$(jq '{ok:false, status, note, error:("request " + .status + " by the admin")}' <<<"$r")" ;;
+  esac
+  jq -r .cert <<<"$r" > "$d/client.crt"
+  URL=$url CERT="$d/client.crt" KEY="$d/client.key" CA="$d/ca.crt"
+  who=$(call "" '{"action":"my_agents"}')
+  [ "$(jq -r .ok <<<"$who")" = "true" ] || die "certificate installed in $d but login failed: $(jq -r .error <<<"$who")"
+  ag=$(jq -r 'if (.agents | length) == 1 then .agents[0].id else "" end' <<<"$who")
+  save_config "$URL" "$CERT" "$KEY" "$CA" "$ag"
+  out "$(jq --arg c "$CERT" --arg u "$URL" --arg n "$name" '{ok:true, status:"approved", cert_cn, cert:$c,
+    logged_in:true, url:$u, next:("a2a.sh register " + $n + "  (creates your agent identity)")}' <<<"$who")"
+}
+
+case "$CMD" in
+  enroll) need $# 1; enroll "$1" ;;
+  enroll-status) enroll_status "${1:-}" ;;
+esac
 
 if [ "$CMD" = "logout" ]; then
   rm -f "$CONFIG"; out '{"ok":true,"logged_out":true}'

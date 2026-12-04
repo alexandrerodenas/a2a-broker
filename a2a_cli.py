@@ -10,8 +10,11 @@ Settings, by priority: flags > env (A2A_URL, A2A_CERT, A2A_KEY, A2A_CA, A2A_AGEN
 ~/.config/a2a/config.json (Windows: %APPDATA%/a2a/config.json), readable only by you.
 """
 import argparse
+import glob
+import hashlib
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -116,6 +119,174 @@ def watch(s, topic, after=None, exec_cmd=None):
         except KeyboardInterrupt:
             return 0
         delay = min(delay * 2, 30)
+
+
+# ---------------------------------------------------------------- certificate enrollment
+
+def rest(url, path, ctx, body=None, headers=None):
+    """Plain JSON request (enrollment endpoints). Returns a dict with ok/error."""
+    h = {"Content-Type": "application/json", **(headers or {})}
+    req = urllib.request.Request(fast_url(url).rstrip("/") + path, headers=h, method="POST" if body else "GET",
+                                 data=json.dumps(body).encode() if body else None)
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return json.load(e)
+        except ValueError:
+            return {"ok": False, "error": f"HTTP {e.code}"}
+    except (urllib.error.URLError, ssl.SSLError, OSError) as e:
+        return {"ok": False, "error": f"cannot reach {url}: {getattr(e, 'reason', e)}"}
+
+
+def norm_fp(fp):
+    return (fp or "").replace(":", "").replace(" ", "").upper()
+
+
+def pretty_fp(hexstr):
+    return ":".join(hexstr[i:i + 2] for i in range(0, len(hexstr), 2))
+
+
+def find_openssl():
+    exe = shutil.which("openssl")
+    if not exe and os.name == "nt":  # Git for Windows ships one
+        for cand in (r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe"):
+            if os.path.exists(cand):
+                return cand
+    return exe
+
+
+def make_key_and_csr(name, key_path, csr_path):
+    """Private key stays on this machine; only the CSR is sent."""
+    exe = find_openssl()
+    if exe:
+        r = subprocess.run([exe, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
+                            "-keyout", key_path, "-out", csr_path], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"openssl failed: {r.stderr.strip()}")
+    else:
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import NameOID
+        except ImportError:
+            raise SystemExit("enroll needs openssl in PATH (or Git for Windows), or `pip install cryptography`")
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        csr = x509.CertificateSigningRequestBuilder().subject_name(
+            x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])).sign(key, hashes.SHA256())
+        with open(key_path, "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                      serialization.NoEncryption()))
+        with open(csr_path, "wb") as f:
+            f.write(csr.public_bytes(serialization.Encoding.PEM))
+    if os.name != "nt":
+        os.chmod(key_path, 0o600)
+
+
+def enroll_dir(name):
+    return os.path.join(os.path.dirname(config_path()), "certs", name)
+
+
+def fetch_ca(url, expected_fp, ca_file):
+    """Get the broker CA: from --ca, or downloaded and checked against a fingerprint (trust on first use)."""
+    if ca_file:
+        with open(ca_file, encoding="utf-8") as f:
+            return f.read()
+    insecure = ssl.create_default_context()
+    insecure.check_hostname, insecure.verify_mode = False, ssl.CERT_NONE  # only to download the public CA cert
+    try:
+        with urllib.request.urlopen(fast_url(url).rstrip("/") + "/ca.crt", timeout=30, context=insecure) as r:
+            pem = r.read().decode()
+    except (urllib.error.URLError, OSError) as e:
+        raise SystemExit(json.dumps({"ok": False, "error": f"cannot reach {url}: {getattr(e, 'reason', e)}"}))
+    fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
+    if expected_fp:
+        if norm_fp(expected_fp) != fp:
+            raise SystemExit(json.dumps({"ok": False, "error": "CA fingerprint mismatch: do NOT trust this broker",
+                                         "got": pretty_fp(fp)}))
+        return pem
+    print(f"Broker CA fingerprint (SHA-256):\n  {pretty_fp(fp)}\n"
+          "Check it with the broker admin (shown in the admin UI and in the broker logs).", file=sys.stderr)
+    if not sys.stdin.isatty():
+        raise SystemExit(json.dumps({"ok": False, "error": "cannot confirm the CA fingerprint without a terminal: "
+                                     "pass --ca-fingerprint or --ca", "ca_fingerprint": pretty_fp(fp)}))
+    if input("Trust this CA? [y/N] ").strip().lower() not in ("y", "yes"):
+        raise SystemExit(json.dumps({"ok": False, "error": "CA not trusted"}))
+    return pem
+
+
+def enroll(name, url, ca_file=None, expected_fp=None, wait=False):
+    d = enroll_dir(name)
+    os.makedirs(d, exist_ok=True)
+    paths = {k: os.path.join(d, f) for k, f in
+             (("key", "client.key"), ("csr", "client.csr"), ("crt", "client.crt"), ("ca", "ca.crt"),
+              ("state", "enrollment.json"))}
+    if os.path.exists(paths["state"]):
+        return {"ok": False, "error": f"an enrollment for {name} already exists in {d}: "
+                f"run `a2a enroll-status {name}` (or delete that folder to start over)"}
+    ca_pem = fetch_ca(url, expected_fp, ca_file)
+    with open(paths["ca"], "w", encoding="utf-8") as f:
+        f.write(ca_pem)
+    make_key_and_csr(name, paths["key"], paths["csr"])
+    with open(paths["csr"], encoding="utf-8") as f:
+        csr = f.read()
+    r = rest(url, "/enroll", ssl.create_default_context(cafile=paths["ca"]), {"name": name, "csr": csr})
+    if not r.get("ok"):
+        for k in ("key", "csr"):
+            os.remove(paths[k])
+        return r
+    state = {"url": url, "name": name, "request_id": r["request_id"], "secret": r["secret"], "code": r["code"]}
+    fd = os.open(paths["state"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    if wait:
+        print(json.dumps({"ok": True, "status": "pending", "code": r["code"],
+                          "next": "give this code to the broker admin; waiting for approval..."}), file=sys.stderr)
+        return enroll_status(name, wait=True)
+    return {"ok": True, "status": "pending", "name": name, "code": r["code"], "request_id": r["request_id"],
+            "next": f"give the code to the broker admin, then run: a2a enroll-status {name} --wait"}
+
+
+def enroll_status(name=None, wait=False):
+    if not name:
+        states = glob.glob(os.path.join(enroll_dir("*"), "enrollment.json"))
+        if len(states) != 1:
+            return {"ok": False, "error": "pass the name of the enrollment" if states else "no enrollment found"}
+        name = os.path.basename(os.path.dirname(states[0]))
+    d = enroll_dir(name)
+    try:
+        with open(os.path.join(d, "enrollment.json"), encoding="utf-8") as f:
+            st = json.load(f)
+    except OSError:
+        return {"ok": False, "error": f"no enrollment for {name}"}
+    ca = os.path.join(d, "ca.crt")
+    while True:
+        r = rest(st["url"], "/enroll/" + st["request_id"], ssl.create_default_context(cafile=ca),
+                 headers={"X-Enroll-Secret": st["secret"]})
+        if not r.get("ok") or r["status"] != "pending" or not wait:
+            break
+        time.sleep(5)
+    if not r.get("ok"):
+        return r
+    if r["status"] in ("rejected", "revoked"):
+        return {"ok": False, "status": r["status"], "note": r.get("note"),
+                "error": f"request {r['status']} by the admin"}
+    if r["status"] == "pending":
+        return {"ok": True, "status": "pending", "code": st["code"], "next": f"a2a enroll-status {name} --wait"}
+    with open(os.path.join(d, "client.crt"), "w", encoding="utf-8") as f:
+        f.write(r["cert"])
+    s = {"url": st["url"], "cert": os.path.join(d, "client.crt"), "key": os.path.join(d, "client.key"),
+         "ca": ca, "agent": None}
+    who = call(s, {"action": "my_agents"})
+    if not who.get("ok"):
+        return {"ok": False, "error": f"certificate installed in {d} but login failed: {who.get('error')}"}
+    if len(who["agents"]) == 1:
+        s["agent"] = who["agents"][0]["id"]
+    save_config(s)
+    return {"ok": True, "status": "approved", "cert_cn": who["cert_cn"], "cert": s["cert"], "logged_in": True,
+            "url": s["url"], "next": f"a2a register {name}  (creates your agent identity)"}
 
 
 def content_arg(value):
@@ -225,6 +396,13 @@ def main():
     sub.add_parser("use", parents=[common], help="select the agent to act as").add_argument(
         "agent_ref", help="name or UUID")
     sub.add_parser("card", parents=[common], help="show the agent card")
+    ep = sub.add_parser("enroll", parents=[common], help="request a client certificate from the broker")
+    ep.add_argument("enroll_name", metavar="name", help="certificate name (CN), e.g. your harness or your name")
+    ep.add_argument("--ca-fingerprint", help="expected SHA-256 fingerprint of the broker CA (from the admin)")
+    ep.add_argument("--wait", action="store_true", help="wait for the admin's approval, then log in")
+    sp_ = sub.add_parser("enroll-status", help="check an enrollment; installs the cert and logs in once approved")
+    sp_.add_argument("enroll_name", metavar="name", nargs="?")
+    sp_.add_argument("--wait", action="store_true", help="poll until the admin decides")
     wp = sub.add_parser("watch", parents=[common], help="stream new messages of a topic as JSON lines")
     wp.add_argument("topic")
     wp.add_argument("--after", type=int, help="also replay messages with id > AFTER")
@@ -241,6 +419,13 @@ def main():
         print(json.dumps(result, indent=2, ensure_ascii=False))
         sys.exit(0 if result.get("ok", True) else 1)
 
+    if a.cmd == "enroll":
+        if not getattr(a, "url", None) and not os.environ.get("A2A_URL"):
+            p.error("enroll needs --url (the broker address)")
+        out(enroll(a.enroll_name, s["url"], getattr(a, "ca", None) or os.environ.get("A2A_CA"),
+                   a.ca_fingerprint, a.wait))
+    if a.cmd == "enroll-status":
+        out(enroll_status(a.enroll_name, a.wait))
     if a.cmd == "logout":
         if os.path.exists(config_path()):
             os.remove(config_path())

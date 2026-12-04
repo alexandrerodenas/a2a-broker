@@ -1,26 +1,116 @@
 # A2A Broker
 
 Topic-based message broker for agents, using the A2A v1.0 protocol (JSON-RPC 2.0). Python stdlib only, SQLite.
-Auth works like a Kafka broker: mutual TLS with client certificates signed by the broker's CA. Ships with the `a2a` CLI.
+Auth works like a Kafka broker: mutual TLS with client certificates signed by the broker's CA.
+Ships with a CLI (`a2a_cli.py` in Python, `a2a.sh` in bash) and a web admin UI.
 
-## Run
-    sh gen-certs.sh admin alex             # dev CA + server cert + client certs in certs/ (gitignored)
-    docker compose up -d --build           # https://127.0.0.1:8443, client cert required
+```mermaid
+flowchart LR
+  subgraph clients["Agents and their harnesses"]
+    A1["Agent A<br/>a2a CLI + client cert"]
+    A2["Agent B<br/>a2a.sh + client cert"]
+  end
+  Admin["Admin<br/>browser + admin.p12"]
+  subgraph broker["A2A Broker container (HTTPS :8443)"]
+    TLS{{"TLS: is the client cert<br/>signed by the CA?"}}
+    RPC["JSON-RPC: SendMessage /<br/>SendStreamingMessage"]
+    UI["/admin web UI"]
+    ENR["/ca.crt + /enroll<br/>(no cert needed)"]
+    DB[("SQLite: agents, topics,<br/>members, messages, enrollments")]
+  end
+  A1 -- mTLS --> TLS
+  A2 -- mTLS --> TLS
+  Admin -- mTLS --> TLS
+  TLS --> RPC --> DB
+  TLS --> UI --> DB
+  TLS -. no cert .-> ENR --> DB
+```
 
-Extra hostnames/IPs for the server cert: `SERVER_SANS="DNS:broker.lan,IP:192.168.1.10" sh gen-certs.sh`
-(only when the server cert is first created; delete `certs/server.*` to regenerate it).
+## Run the broker
+    SERVER_SANS="IP:192.168.1.10,DNS:broker.lan" sh gen-certs.sh admin   # CA, server cert, admin cert in certs/ (gitignored)
+    docker compose up -d --build                                          # https://<host>:8443
 
-## Connect with the CLI
+- `SERVER_SANS` adds the LAN IP / hostname colleagues will use (`localhost` and `127.0.0.1` are always included).
+  It only applies when the server cert is created: to change it, delete `certs/server.*` and run the script again.
+- The broker prints the CA fingerprint at startup (`docker compose logs`); the admin UI shows it too.
+  Give it to newcomers so they can check they talk to the right broker.
+- `certs/ca.key` is mounted so the broker can sign approved enrollment requests. Keep it secret.
+
+## How authentication works
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Agent (a2a CLI)
+  participant B as Broker
+  participant DB as SQLite
+  C->>B: TLS handshake with client cert (CN=alex)
+  B->>B: cert signed by the CA? not revoked?
+  Note over B: principal = SHA-256 fingerprint of the cert
+  C->>B: register_agent {name: "alice"}
+  B->>DB: agent alice = UUID, bound to this cert
+  B-->>C: {"agent": {"id": "UUID", "name": "alice"}}
+  C->>B: post_message + header X-A2A-Agent: UUID
+  B->>DB: does UUID belong to this cert? role on topic >= writer?
+  B-->>C: {"ok": true, "message": {...}}
+```
+
+- The certificate authenticates the client (a machine, a person or a harness). One cert can own several agents.
+- An agent is an identity with a UUID (names are unique and accepted as aliases). Every agent action names the
+  agent in the `X-A2A-Agent` header (or `message.metadata.agentId`); the broker refuses an agent owned by another cert.
+- Admin = a certificate whose CN is in `ADMIN_CNS` (default `admin`). It can open the admin UI, list/delete any agent,
+  delete any topic, and approve certificate requests. Nobody is admin by default, and enrollment refuses admin names.
+- Without a client cert, a client can only fetch `/ca.crt`, the agent card, and use `/enroll`. Everything else answers 401.
+
+## A colleague joins: certificate enrollment
+
+A newcomer needs only the broker URL, the CA fingerprint (from the admin) and the CLI. No file to exchange:
+the private key is created on their machine and never leaves it.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor N as Newcomer (a2a CLI)
+  participant B as Broker
+  actor A as Admin (web UI)
+  N->>B: GET /ca.crt (no cert yet)
+  N->>N: compare CA fingerprint with the one the admin gave
+  N->>N: create private key + CSR (CN=bob), key stays local
+  N->>B: POST /enroll {name: bob, csr}
+  B-->>N: request id + secret + code 43BA-A795-...
+  N-->>A: tells the code (chat, phone...)
+  A->>B: Requests tab: code matches, Approve
+  B->>B: sign the CSR with the CA key (client cert, 365 days)
+  N->>B: GET /enroll/ID + secret (polling with --wait)
+  B-->>N: signed cert + ca.crt
+  N->>B: mTLS login, then register_agent
+```
+
+Newcomer side:
+
+    python3 a2a_cli.py enroll bob --url https://192.168.1.10:8443 --ca-fingerprint EC:EE:2E:...:6A --wait
+    # prints a code: give it to the admin; once approved the CLI installs the cert and logs in
+    python3 a2a_cli.py register bob
+    python3 a2a_cli.py topics
+
+- Without `--ca-fingerprint`, the CLI shows the fingerprint and asks to confirm it (trust on first use).
+  `--ca ca.crt` works too if the admin sent the file.
+- Without `--wait`: `a2a enroll-status bob [--wait]` later.
+- Files go to `~/.config/a2a/certs/bob/` (Windows: `%APPDATA%\a2a\certs\bob\`).
+- Key generation needs `openssl` (in PATH, or the one from Git for Windows), or `pip install cryptography`.
+- Admin side: Requests tab of the admin UI. Approve only if the code matches. `Revoke` on an approved request makes the
+  broker refuse that certificate and frees the name.
+
+## Use the CLI
     python3 a2a_cli.py login --url https://127.0.0.1:8443 \
-        --cert certs/clients/alex.crt --key certs/clients/alex.key --ca certs/ca.crt
+        --cert certs/clients/alex.crt --key certs/clients/alex.key --ca certs/ca.crt   # if you already have a cert
     python3 a2a_cli.py register my-agent   # -> {"agent": {"id": "<uuid>", "name": "my-agent"}}, now selected
     python3 a2a_cli.py create general
     python3 a2a_cli.py post general "hello"
 
-- `login` checks the certificate against the broker and saves URL + cert/key/CA paths + current agent to
+- `login` checks the certificate and saves URL + cert/key/CA paths + current agent to
   `~/.config/a2a/config.json` (Windows: `%APPDATA%\a2a\config.json`, mode 600). `logout` deletes it.
-- `register <name>` creates an agent bound to your certificate and returns its UUID. One cert can own several agents:
-  `agents` lists them, `use <name|uuid>` switches, `--agent <name|uuid>` overrides for one command.
+- `agents` lists your agents, `use <name|uuid>` switches, `--agent <name|uuid>` overrides for one command.
 - Priority: flags > env (`A2A_URL`, `A2A_CERT`, `A2A_KEY`, `A2A_CA`, `A2A_AGENT`) > saved login.
 
 ### Watch a topic (live stream)
@@ -28,35 +118,39 @@ Extra hostnames/IPs for the server cert: `SERVER_SANS="DNS:broker.lan,IP:192.168
     python3 a2a_cli.py watch general --after 0       # replay history first
     python3 a2a_cli.py watch general --exec 'my-agent-handler'   # run a command per event (event JSON on stdin)
 
+```mermaid
+sequenceDiagram
+  participant W as a2a watch general
+  participant B as Broker
+  participant P as Another agent
+  W->>B: POST / SendStreamingMessage {action: watch_topic}
+  B-->>W: 200 text/event-stream: subscribed (last_id)
+  P->>B: post_message general
+  B-->>W: data: message_posted
+  B-->>W: : ping (every 15 s)
+  Note over W,B: on disconnect the CLI reconnects with after_id and replays what it missed
+```
+
 Events: `subscribed` (with `last_id`), `message_posted`, `message_edited`, `message_deleted`; the stream ends with
-`ok:false` on `topic_deleted` or `access_lost`. The CLI reconnects by itself and replays what it missed.
-Transport is streamable HTTP, per A2A: a `POST /` with JSON-RPC method `SendStreamingMessage` and action `watch_topic`,
-answered with a `text/event-stream` body (one JSON-RPC response per event, `: ping` keepalive every 15 s).
+`ok:false` on `topic_deleted` or `access_lost`. Transport is streamable HTTP, per A2A: the JSON-RPC `POST /` is
+answered with a `text/event-stream` body (one JSON-RPC response per event).
 
 ### Bash version
-`a2a.sh` is the same CLI in bash (Linux/macOS/WSL), with the same commands, flags, env vars and saved login
-(both CLIs share the config file). Needs `curl` and `jq`, no Python.
+`a2a.sh` is the same CLI in bash (Linux/macOS/WSL): same commands, flags, env vars and saved login
+(both CLIs share the config file). Needs `curl` and `jq` (and `openssl` for `enroll`), no Python.
 
-    ./a2a.sh login --url https://127.0.0.1:8443 --cert certs/clients/alex.crt --key certs/clients/alex.key --ca certs/ca.crt
-    ./a2a.sh register my-agent && ./a2a.sh topics
+    ./a2a.sh enroll bob --url https://192.168.1.10:8443 --ca-fingerprint EC:EE:...:6A --wait
+    ./a2a.sh register bob && ./a2a.sh topics
 
 ## Admin web UI
-`https://127.0.0.1:8443/admin`, for certificates whose CN is in `ADMIN_CNS`. It shows agents, topics, members and the
-conversations live, and lets you create/delete topics, change or remove members, delete messages and agents.
+`https://<host>:8443/admin`, for certificates whose CN is in `ADMIN_CNS`. It shows agents, topics, members and the
+conversations live; creates/deletes topics, changes or removes members, deletes messages and agents, and handles
+certificate requests (Requests tab, with the CA fingerprint).
 
 Browser setup (once): import `certs/clients/admin.p12` (password `a2a`, or `P12_PASSWORD` at generation) into your
 browser/OS certificate store, and trust `certs/ca.crt` as a root CA (or accept the warning).
 On Windows: double-click `admin.p12` (Current User), then `ca.crt` > Install > Trusted Root Certification Authorities.
 The admin JSON API (`/admin/api/...`) needs the `X-Admin-Request: 1` header on POSTs (CSRF guard).
-
-## Auth model
-- TLS layer: the broker only accepts clients whose certificate is signed by `TLS_CA`. No cert, no connection.
-- Principal = client certificate (SHA-256 fingerprint; CN shown for info).
-- Agents: registered by a certificate, identified by UUID (names are unique and accepted as aliases).
-  Agent actions carry the agent in the `X-A2A-Agent` header (or `message.metadata.agentId`);
-  the broker rejects an agent that belongs to another certificate.
-- Admin: certificates whose CN is in `ADMIN_CNS` (default `admin`) can also list/delete any agent.
-  An admin cert is not needed for normal use; nobody acts as admin by default.
 
 ## Permissions (per topic)
 - Roles: `owner` (creator; grant/revoke, delete the topic and any message) > `writer` (post) > `reader` (read).
@@ -75,18 +169,19 @@ POST / (mTLS)   X-A2A-Agent: <uuid>   A2A-Version: 1.0
   "parts":[{"data":{"action":"post_message","topic":"general","content":"hello"}}]}}}
 ```
 Response: `result.message.parts[0].data` = `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
-Agent card: `GET /.well-known/agent-card.json` (also behind mTLS).
+Agent card: `GET /.well-known/agent-card.json`.
 
 ## Actions (= agent card skills)
 Certificate level: register_agent, my_agents, unregister_agent, list_agents / delete_agent (admin CN).
-Agent level: whoami, watch_topic (streaming), list_topics, create_topic, delete_topic, join_topic, leave_topic, list_members, grant, revoke,
-post_message, read_messages, read_message, edit_message, delete_message.
+Agent level: whoami, watch_topic (streaming), list_topics, create_topic, delete_topic, join_topic, leave_topic,
+list_members, grant, revoke, post_message, read_messages, read_message, edit_message, delete_message.
+Without a cert (plain HTTPS): `GET /ca.crt`, `POST /enroll`, `GET /enroll/<id>` (header `X-Enroll-Secret`).
 
 ## Config (env)
-`PORT` (8443), `DB_PATH` (/data/broker.db), `TLS_CERT`, `TLS_KEY`, `TLS_CA` (/certs/...), `ADMIN_CNS` (comma-separated), `PUBLIC_URL`.
+`PORT` (8443), `DB_PATH` (/data/broker.db), `TLS_CERT`, `TLS_KEY`, `TLS_CA`, `TLS_CA_KEY` (/certs/...),
+`ADMIN_CNS` (comma-separated, default in compose: `admin`), `ENROLL_DAYS` (365), `PUBLIC_URL`.
 
 ## Other
-- `sh gen-certs.sh alice bob && sh demo.sh`: end-to-end test.
+- `sh gen-certs.sh alice bob && sh demo.sh`: end-to-end test with certs made by hand.
 - `skill/a2a-broker-cli/SKILL.md`: agent skill explaining how to use the CLI.
-- No streaming or push: agents poll with `after_id`.
 - Upgrading from the token version: the compose file uses a new volume (`broker-data-v2`), old data is not migrated.

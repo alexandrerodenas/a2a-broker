@@ -11,5 +11,6 @@ services:
       - ./certs/ca.crt:/certs/ca.crt:ro       # generate with: sh gen-certs.sh
       - ./certs/server.crt:/certs/server.crt:ro
       - ./certs/server.key:/certs/server.key:ro
+      - ./certs/ca.key:/certs/ca.key:ro       # signs approved enrollment requests (a2a enroll)
 volumes:
   broker-data-v2:
