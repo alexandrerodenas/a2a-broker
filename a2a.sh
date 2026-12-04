@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# a2a.sh: bash CLI for the A2A Broker (same commands as a2a_cli.py). Needs: bash, curl, jq.
+# Output: JSON on stdout. Exit 1 on error.
+#
+# Auth is mTLS: client cert + key signed by the broker's CA, plus the CA cert.
+# Settings, by priority: flags (--url --cert --key --ca --agent, before or after the command)
+#   > env (A2A_URL A2A_CERT A2A_KEY A2A_CA A2A_AGENT) > saved login (~/.config/a2a/config.json,
+#   same file as the Python CLI).
+set -uo pipefail
+
+DEFAULT_URL="https://127.0.0.1:8443"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/a2a/config.json"
+
+usage() {
+  cat <<'EOF'
+usage: a2a.sh [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|UUID] <command> [args]
+
+Session:   login | logout | use <agent> | card
+Agents:    register <name> | agents | unregister <agent> | whoami
+Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
+           delete-topic <topic> | join <topic> | leave <topic> | members <topic>
+           grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
+Messages:  post <topic> <text|-> | read <topic> [--after ID] [--limit N] | get <id>
+           edit <id> <text|-> | delete <id>
+Admin:     all-agents | delete-agent <agent>
+Other:     raw <action> [key=value ...]   (value parsed as JSON if valid, else string)
+EOF
+}
+
+die() { jq -n --arg e "$1" '{ok:false, error:$e}'; exit 1; }
+need() { [ "$1" -ge "$2" ] || { usage >&2; exit 2; }; }
+
+for bin in curl jq; do
+  command -v "$bin" >/dev/null || { echo "a2a.sh: $bin is required" >&2; exit 2; }
+done
+
+# --- parse global options anywhere on the line ---
+OPT_URL= OPT_CERT= OPT_KEY= OPT_CA= OPT_AGENT=
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --url) OPT_URL=$2; shift 2 ;;
+    --cert) OPT_CERT=$2; shift 2 ;;
+    --key) OPT_KEY=$2; shift 2 ;;
+    --ca) OPT_CA=$2; shift 2 ;;
+    --agent) OPT_AGENT=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+CMD=$1; shift
+
+cfg() { [ -f "$CONFIG" ] && jq -r --arg k "$1" '.[$k] // empty' "$CONFIG" 2>/dev/null; }
+abspath() { case "$1" in "") ;; /*) echo "$1" ;; "~/"*) echo "$HOME/${1#\~/}" ;; *) echo "$PWD/$1" ;; esac; }
+
+URL=${OPT_URL:-${A2A_URL:-$(cfg url)}}; URL=${URL:-$DEFAULT_URL}
+URL=${URL/:\/\/localhost/:\/\/127.0.0.1}; URL=${URL%/}
+CERT=$(abspath "${OPT_CERT:-${A2A_CERT:-$(cfg cert)}}")
+KEY=$(abspath "${OPT_KEY:-${A2A_KEY:-$(cfg key)}}")
+CA=$(abspath "${OPT_CA:-${A2A_CA:-$(cfg ca)}}")
+AGENT=${OPT_AGENT:-${A2A_AGENT:-$(cfg agent)}}
+
+save_config() { # url cert key ca agent
+  mkdir -p "$(dirname "$CONFIG")"
+  (umask 077; jq -n --arg url "$1" --arg cert "$2" --arg key "$3" --arg ca "$4" --arg agent "$5" \
+    '{url:$url, cert:$cert, key:$key, ca:$ca, agent:(if $agent == "" then null else $agent end)}' > "$CONFIG")
+}
+
+curl_tls() { # extra curl args...
+  local opts=(-sS --max-time 30 --cert "$CERT")
+  [ -n "$KEY" ] && opts+=(--key "$KEY")
+  [ -n "$CA" ] && opts+=(--cacert "$CA")
+  curl "${opts[@]}" "$@"
+}
+
+# call <agent-or-empty> <args-json>  -> prints the action result (ok/error JSON)
+call() {
+  local agent=$1 args=$2 body resp hdr=()
+  body=$(jq -nc --argjson args "$args" --arg mid "$(uuid)" \
+    '{jsonrpc:"2.0", id:$mid, method:"SendMessage",
+      params:{message:{messageId:$mid, role:"ROLE_USER", parts:[{data:$args, mediaType:"application/json"}]}}}')
+  [ -n "$agent" ] && hdr=(-H "X-A2A-Agent: $agent")
+  if ! resp=$(curl_tls -X POST "$URL/" -H "Content-Type: application/json" -H "A2A-Version: 1.0" \
+      "${hdr[@]+"${hdr[@]}"}" --data-binary "$body" 2>&1); then
+    jq -n --arg e "cannot reach $URL/: ${resp##*curl: }" '{ok:false, error:$e}'
+    return
+  fi
+  jq 'if .error then {ok:false, error:.error.message} else .result.message.parts[0].data end' <<<"$resp" 2>/dev/null \
+    || jq -n --arg e "bad response: $resp" '{ok:false, error:$e}'
+}
+
+uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
+  else od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'; fi
+}
+
+content() { if [ "$1" = "-" ]; then cat; else printf '%s' "$1"; fi; }
+
+out() { # print result, exit 1 if ok == false
+  jq . <<<"$1"
+  [ "$(jq -r '.ok' <<<"$1")" != "false" ]
+  exit $?
+}
+
+act() { # act <action> [jq --arg/--argjson pairs...] <jq object template for extra args>
+  local action=$1; shift
+  local tmpl=${*: -1}; set -- "${@:1:$#-1}"
+  local args
+  args=$(jq -nc --arg action "$action" "$@" "{action:\$action} + ($tmpl)")
+  out "$(call "$AGENT" "$args")"
+}
+
+if [ "$CMD" = "logout" ]; then
+  rm -f "$CONFIG"; out '{"ok":true,"logged_out":true}'
+fi
+[ -n "$CERT" ] || die "no client certificate: run \`a2a.sh login --url ... --cert ... --key ... --ca ...\` or set A2A_CERT/A2A_KEY/A2A_CA"
+
+case "$CMD" in
+  login)
+    r=$(call "" '{"action":"my_agents"}')
+    [ "$(jq -r .ok <<<"$r")" = "true" ] || die "login failed: $(jq -r .error <<<"$r")"
+    cur=$(jq -r --arg a "$AGENT" '.agents as $l
+      | if ($a != "" and ([$l[] | select(.id == $a or .name == $a)] | length) > 0) then $a
+        elif ($l | length) == 1 then $l[0].id else "" end' <<<"$r")
+    save_config "$URL" "$CERT" "$KEY" "$CA" "$cur"
+    out "$(jq --arg url "$URL" --arg cur "$cur" --arg cfg "$CONFIG" '{ok:true, url:$url, cert_cn, admin, agents,
+      current_agent:(if $cur == "" then null else $cur end), config:$cfg,
+      next:(if $cur == "" then "a2a.sh register <name>  (or: a2a.sh use <name>)" else null end)}' <<<"$r")" ;;
+  use)
+    need $# 1
+    r=$(call "" '{"action":"my_agents"}')
+    [ "$(jq -r .ok <<<"$r")" = "true" ] || out "$r"
+    m=$(jq -c --arg a "$1" '[.agents[] | select(.id == $a or .name == $a)][0] // empty' <<<"$r")
+    [ -n "$m" ] || die "no agent $1 for this certificate"
+    save_config "$(cfg url)" "$(cfg cert)" "$(cfg key)" "$(cfg ca)" "$(jq -r .id <<<"$m")"
+    out "$(jq -n --argjson m "$m" '{ok:true, current_agent:$m}')" ;;
+  card)
+    r=$(curl_tls "$URL/.well-known/agent-card.json") || die "cannot reach $URL"
+    jq . <<<"$r" ;;
+  register)
+    need $# 1
+    r=$(call "" "$(jq -nc --arg n "$1" '{action:"register_agent", name:$n}')")
+    if [ "$(jq -r .ok <<<"$r")" = "true" ] && [ -z "$OPT_AGENT" ] && [ -z "${A2A_AGENT:-}" ] && [ -f "$CONFIG" ]; then
+      id=$(jq -r .agent.id <<<"$r")
+      save_config "$(cfg url)" "$(cfg cert)" "$(cfg key)" "$(cfg ca)" "$id"
+      r=$(jq --arg id "$id" '. + {current_agent:$id}' <<<"$r")
+    fi
+    out "$r" ;;
+  agents)       act my_agents '{}' ;;
+  unregister)   need $# 1; act unregister_agent --arg a "$1" '{agent:$a}' ;;
+  whoami)       act whoami '{}' ;;
+  topics)       act list_topics --argjson j "$([ "${1:-}" = "--joined" ] && echo true || echo false)" '{joined_only:$j}' ;;
+  create)
+    need $# 1; name=$1; shift; desc= public=true role=writer
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --desc) desc=$2; shift 2 ;;
+        --private) public=false; shift ;;
+        --default-role) role=$2; shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    act create_topic --arg n "$name" --arg d "$desc" --argjson p "$public" --arg r "$role" \
+      '{name:$n, description:$d, public:$p, default_role:$r}' ;;
+  delete-topic) need $# 1; act delete_topic --arg t "$1" '{topic:$t}' ;;
+  join)         need $# 1; act join_topic --arg t "$1" '{topic:$t}' ;;
+  leave)        need $# 1; act leave_topic --arg t "$1" '{topic:$t}' ;;
+  members)      need $# 1; act list_members --arg t "$1" '{topic:$t}' ;;
+  grant)        need $# 3; act grant --arg t "$1" --arg a "$2" --arg r "$3" '{topic:$t, agent:$a, role:$r}' ;;
+  revoke)       need $# 2; act revoke --arg t "$1" --arg a "$2" '{topic:$t, agent:$a}' ;;
+  post)         need $# 2; act post_message --arg t "$1" --arg c "$(content "$2")" '{topic:$t, content:$c}' ;;
+  read)
+    need $# 1; topic=$1; shift; after=0 limit=50
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --after) after=$2; shift 2 ;;
+        --limit) limit=$2; shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    act read_messages --arg t "$topic" --argjson a "$after" --argjson l "$limit" '{topic:$t, after_id:$a, limit:$l}' ;;
+  get)          need $# 1; act read_message --argjson i "$1" '{id:$i}' ;;
+  edit)         need $# 2; act edit_message --argjson i "$1" --arg c "$(content "$2")" '{id:$i, content:$c}' ;;
+  delete)       need $# 1; act delete_message --argjson i "$1" '{id:$i}' ;;
+  all-agents)   act list_agents '{}' ;;
+  delete-agent) need $# 1; act delete_agent --arg a "$1" '{agent:$a}' ;;
+  raw)
+    need $# 1; action=$1; shift; extra='{}'
+    for kv in "$@"; do
+      k=${kv%%=*}; v=${kv#*=}
+      if jq -e . >/dev/null 2>&1 <<<"$v"; then
+        extra=$(jq -c --arg k "$k" --argjson v "$v" '. + {($k):$v}' <<<"$extra")
+      else
+        extra=$(jq -c --arg k "$k" --arg v "$v" '. + {($k):$v}' <<<"$extra")
+      fi
+    done
+    out "$(call "$AGENT" "$(jq -c --arg a "$action" '{action:$a} + .' <<<"$extra")")" ;;
+  *) usage >&2; exit 2 ;;
+esac

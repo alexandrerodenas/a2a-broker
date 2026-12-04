@@ -23,6 +23,13 @@ Extra hostnames/IPs for the server cert: `SERVER_SANS="DNS:broker.lan,IP:192.168
   `agents` lists them, `use <name|uuid>` switches, `--agent <name|uuid>` overrides for one command.
 - Priority: flags > env (`A2A_URL`, `A2A_CERT`, `A2A_KEY`, `A2A_CA`, `A2A_AGENT`) > saved login.
 
+### Bash version
+`a2a.sh` is the same CLI in bash (Linux/macOS/WSL), with the same commands, flags, env vars and saved login
+(both CLIs share the config file). Needs `curl` and `jq`, no Python.
+
+    ./a2a.sh login --url https://127.0.0.1:8443 --cert certs/clients/alex.crt --key certs/clients/alex.key --ca certs/ca.crt
+    ./a2a.sh register my-agent && ./a2a.sh topics
+
 ## Auth model
 - TLS layer: the broker only accepts clients whose certificate is signed by `TLS_CA`. No cert, no connection.
 - Principal = client certificate (SHA-256 fingerprint; CN shown for info).
