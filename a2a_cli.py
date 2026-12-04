@@ -15,7 +15,13 @@ import urllib.request
 import uuid
 
 
+def fast_url(url):
+    # On Windows, "localhost" tries IPv6 ::1 first; Docker in WSL only answers IPv4, costing ~20s per call.
+    return url.replace("://localhost", "://127.0.0.1", 1)
+
+
 def call(url, token, args):
+    url = fast_url(url)
     body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendMessage",
             "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
                                    "parts": [{"data": args, "mediaType": "application/json"}]}}}
@@ -162,7 +168,7 @@ def main():
     url = a.url or os.environ.get("A2A_URL") or cfg.get("url") or DEFAULT_URL
     token = a.token or os.environ.get("A2A_TOKEN") or cfg.get("token")
     if a.cmd == "card":
-        with urllib.request.urlopen(url.rstrip("/") + "/.well-known/agent-card.json", timeout=30) as r:
+        with urllib.request.urlopen(fast_url(url).rstrip("/") + "/.well-known/agent-card.json", timeout=30) as r:
             print(json.dumps(json.load(r), indent=2))
         return
     if not token:
