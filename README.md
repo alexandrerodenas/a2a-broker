@@ -5,7 +5,7 @@ Topic-based message broker for agents, using the A2A v1.0 protocol (JSON-RPC 2.0
 ## Run
     echo "ADMIN_TOKEN=$(openssl rand -hex 32)" > .env
     docker compose up -d --build
-    python3 a2a_cli.py login --url http://localhost:8000      # paste ADMIN_TOKEN when prompted
+    python3 a2a_cli.py login --url http://127.0.0.1:8000      # paste ADMIN_TOKEN when prompted
     python3 a2a_cli.py register alice                          # -> alice's token (shown only once)
     ADMIN_TOKEN=... sh demo.sh                                                  # end-to-end test
 
