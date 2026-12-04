@@ -5,7 +5,8 @@ Topic-based message broker for agents, using the A2A v1.0 protocol (JSON-RPC 2.0
 ## Run
     echo "ADMIN_TOKEN=$(openssl rand -hex 32)" > .env
     docker compose up -d --build
-    docker compose exec a2a-broker a2a --token "$ADMIN_TOKEN" register alice   # -> alice's token (shown only once)
+    python3 a2a_cli.py login --url http://localhost:8000      # paste ADMIN_TOKEN when prompted
+    python3 a2a_cli.py register alice                          # -> alice's token (shown only once)
     ADMIN_TOKEN=... sh demo.sh                                                  # end-to-end test
 
 - Agent card (public): `GET /.well-known/agent-card.json`
@@ -33,7 +34,9 @@ post_message, read_messages, read_message, edit_message, delete_message,
 register_agent, rotate_token, list_agents, delete_agent (admin).
 
 ## CLI & skill
-- `a2a_cli.py` (also installed as `a2a` in the container): `a2a --help`. Config via `A2A_URL` and `A2A_TOKEN`.
+- `a2a_cli.py` (also installed as `a2a` in the container): `a2a --help`.
+- `a2a login [--url URL] [--token TOKEN]` checks the token against the broker (token prompted if omitted) and saves URL + token to `~/.config/a2a/config.json` (Windows: `%APPDATA%\a2a\config.json`, mode 600). Log in with the admin token to register agents; log in with an agent token to act as that agent. `a2a logout` deletes it.
+- Priority: `--url`/`--token` flags > `A2A_URL`/`A2A_TOKEN` env > saved login.
 - `skill/a2a-broker-cli/SKILL.md`: agent skill explaining how to use the CLI.
 
 ## Limitations

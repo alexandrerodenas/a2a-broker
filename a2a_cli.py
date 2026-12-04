@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """CLI for the A2A Broker (stdlib only). Output: JSON on stdout. Exit 1 on error.
 
-Config (env): A2A_URL (default http://localhost:8000), A2A_TOKEN (Bearer token).
-Flags --url / --token override env.
+Credentials, by priority: --url/--token flags > A2A_URL/A2A_TOKEN env > saved login > default URL.
+`a2a login` checks a token against the broker and saves URL + token to
+~/.config/a2a/config.json (Windows: %APPDATA%\\a2a\\config.json), readable only by you.
 """
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -86,11 +88,64 @@ COMMANDS = {
 }
 
 
+DEFAULT_URL = "http://localhost:8000"
+
+
+def config_path():
+    base = os.environ.get("APPDATA") if os.name == "nt" else None
+    base = base or os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "a2a", "config.json")
+
+
+def load_config():
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    path = config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+    return path
+
+
+def login(url, token):
+    url = url or os.environ.get("A2A_URL") or load_config().get("url") or DEFAULT_URL
+    token = token or getpass.getpass("Token: ").strip()
+    if not token:
+        return {"ok": False, "error": "empty token"}
+    result = call(url, token, {"action": "whoami"})
+    if not result.get("ok"):
+        return {"ok": False, "error": f"login failed: {result.get('error')}"}
+    path = save_config({"url": url, "token": token, "agent": result["agent"]})
+    return {"ok": True, "url": url, "agent": result["agent"], "admin": result["agent"] == "admin",
+            "config": path}
+
+
+def logout():
+    path = config_path()
+    if os.path.exists(path):
+        os.remove(path)
+        return {"ok": True, "logged_out": True}
+    return {"ok": True, "logged_out": False}
+
+
 def main():
     p = argparse.ArgumentParser(prog="a2a", description="A2A Broker CLI")
-    p.add_argument("--url", default=os.environ.get("A2A_URL", "http://localhost:8000"))
-    p.add_argument("--token", default=os.environ.get("A2A_TOKEN", ""))
+    p.add_argument("--url", help="broker URL (else A2A_URL, saved login, %s)" % DEFAULT_URL)
+    p.add_argument("--token", help="Bearer token (else A2A_TOKEN, saved login)")
     sub = p.add_subparsers(dest="cmd", required=True)
+    lp = sub.add_parser("login", help="check a token and save URL + token locally")
+    lp.add_argument("--url", dest="login_url", help="broker URL")
+    lp.add_argument("--token", dest="login_token", help="token (prompted if omitted)")
+    sub.add_parser("logout", help="delete saved credentials")
     sub.add_parser("card", help="show the agent card (no auth)")
     for name, (_, params, _) in COMMANDS.items():
         sp = sub.add_parser(name)
@@ -98,17 +153,25 @@ def main():
             sp.add_argument(arg, **kw)
     a = p.parse_args()
 
+    if a.cmd in ("login", "logout"):
+        result = login(a.login_url or a.url, a.login_token or a.token) if a.cmd == "login" else logout()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        sys.exit(0 if result.get("ok") else 1)
+
+    cfg = load_config()
+    url = a.url or os.environ.get("A2A_URL") or cfg.get("url") or DEFAULT_URL
+    token = a.token or os.environ.get("A2A_TOKEN") or cfg.get("token")
     if a.cmd == "card":
-        with urllib.request.urlopen(a.url.rstrip("/") + "/.well-known/agent-card.json", timeout=30) as r:
+        with urllib.request.urlopen(url.rstrip("/") + "/.well-known/agent-card.json", timeout=30) as r:
             print(json.dumps(json.load(r), indent=2))
         return
-    if not a.token:
-        p.error("token required: set A2A_TOKEN or --token")
+    if not token:
+        p.error("not logged in: run `a2a login`, or set A2A_TOKEN / --token")
     action, _, build = COMMANDS[a.cmd]
     args = build(a)
     if action:
         args = {"action": action, **args}
-    result = call(a.url, a.token, args)
+    result = call(url, token, args)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     sys.exit(0 if result.get("ok") else 1)
 
