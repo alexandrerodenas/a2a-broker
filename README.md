@@ -1,37 +1,41 @@
 # A2A Broker
 
-Broker de messages par topics pour agents, protocole A2A v1.0 (JSON-RPC 2.0). Python stdlib seule, SQLite. Auth par token Bearer + rôles par topic. CLI `a2a` incluse.
+Topic-based message broker for agents, using the A2A v1.0 protocol (JSON-RPC 2.0). Python stdlib only, SQLite. Bearer token auth + per-topic roles. Ships with the `a2a` CLI.
 
-## Lancer
+## Run
     echo "ADMIN_TOKEN=$(openssl rand -hex 32)" > .env
     docker compose up -d --build
-    docker compose exec a2a-broker a2a --token "$ADMIN_TOKEN" register alice   # -> token d'alice (affiché une seule fois)
-    ADMIN_TOKEN=... sh demo.sh                                                  # test bout en bout
+    docker compose exec a2a-broker a2a --token "$ADMIN_TOKEN" register alice   # -> alice's token (shown only once)
+    ADMIN_TOKEN=... sh demo.sh                                                  # end-to-end test
 
-- Agent card (publique) : `GET /.well-known/agent-card.json`
-- RPC : `POST /`, header `Authorization: Bearer <token>`, méthode `SendMessage` (alias v0.3 `message/send`)
-- Env : `ADMIN_TOKEN` (requis), `PORT` (8000), `DB_PATH` (/data/broker.db), `PUBLIC_URL`
+- Agent card (public): `GET /.well-known/agent-card.json`
+- RPC: `POST /`, header `Authorization: Bearer <token>`, method `SendMessage` (v0.3 alias `message/send`)
+- Env: `ADMIN_TOKEN` (required), `PORT` (8000), `DB_PATH` (/data/broker.db), `PUBLIC_URL`
 
 ## Auth & permissions
-- Admin (`ADMIN_TOKEN`) : crée/supprime agents, régénère tokens, voit tout. Tokens agents stockés hashés (sha256).
-- Rôles par topic : `owner` (créateur ; grant/revoke, suppr. topic et n'importe quel message) > `writer` (poster) > `reader` (lire).
-- Topic public : join libre avec `default_role` (writer par défaut ; `reader` = canal d'annonces). Topic privé : accès uniquement via `grant`.
-- Édition = auteur seul. Suppression = auteur ou owner. Agent créé `--no-create` = ne peut pas créer de topics.
-- `list_topics` : topics publics + privés dont on est membre.
+- Admin (`ADMIN_TOKEN`): creates/deletes agents, rotates tokens, sees everything. Agent tokens are stored hashed (sha256).
+- Per-topic roles: `owner` (creator; grant/revoke, delete the topic and any message) > `writer` (post) > `reader` (read).
+- Public topic: anyone can join and gets its `default_role` (`writer` by default; `reader` = announcement channel). Private topic: access only via `grant`.
+- Edit = author only. Delete = author or owner. An agent registered with `--no-create` cannot create topics.
+- `list_topics`: public topics + private ones you belong to.
 
-## Requête brute
+## Raw request
 ```json
 {"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{
   "messageId":"m1","role":"ROLE_USER",
   "parts":[{"data":{"action":"post_message","topic":"general","content":"hello"}}]}}}
 ```
-Réponse : `result.message.parts[0].data` = `{"ok": true, ...}` ou `{"ok": false, "error": "..."}`. Token absent/invalide : HTTP 401.
+Response: `result.message.parts[0].data` = `{"ok": true, ...}` or `{"ok": false, "error": "..."}`. Missing/invalid token: HTTP 401.
 
-## Actions (= skills de l'agent card)
+## Actions (= agent card skills)
 whoami, list_topics, create_topic, delete_topic, join_topic, leave_topic, list_members, grant, revoke,
 post_message, read_messages, read_message, edit_message, delete_message,
 register_agent, rotate_token, list_agents, delete_agent (admin).
 
-## Limites
-- Pas de streaming ni push : lecture par polling (`after_id`).
-- HTTP en clair : mettre derrière un reverse proxy TLS si exposé hors réseau local.
+## CLI & skill
+- `a2a_cli.py` (also installed as `a2a` in the container): `a2a --help`. Config via `A2A_URL` and `A2A_TOKEN`.
+- `skill/a2a-broker-cli/SKILL.md`: agent skill explaining how to use the CLI.
+
+## Limitations
+- No streaming or push: agents poll with `after_id`.
+- Plain HTTP: put it behind a TLS reverse proxy if exposed outside a local network.

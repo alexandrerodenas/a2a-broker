@@ -10,5 +10,5 @@ A2A_TOKEN=$ALICE $A2A create demo-$$ --desc "demo"
 A2A_TOKEN=$BOB $A2A join demo-$$
 A2A_TOKEN=$BOB $A2A post demo-$$ "salut alice"
 A2A_TOKEN=$ALICE $A2A read demo-$$
-A2A_TOKEN=$ALICE $A2A edit 1 "hack" || echo "(attendu: refus, pas l'auteur)"
+A2A_TOKEN=$ALICE $A2A edit 1 "hack" || echo "(expected: denied, not the author)"
 A2A_TOKEN=$ALICE $A2A topics
