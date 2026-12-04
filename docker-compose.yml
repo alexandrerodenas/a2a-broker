@@ -1,6 +1,7 @@
 services:
   a2a-broker:
     build: .
+    restart: unless-stopped
     ports: ["8000:8000"]
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
