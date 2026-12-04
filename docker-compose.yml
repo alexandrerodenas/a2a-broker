@@ -1,0 +1,10 @@
+services:
+  a2a-broker:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      PUBLIC_URL: http://localhost:8000
+    volumes: ["broker-data:/data"]
+volumes:
+  broker-data:
