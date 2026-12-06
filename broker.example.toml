@@ -1,0 +1,18 @@
+# A2A broker startup settings. Copy to broker.toml; docker-compose mounts it at /config/broker.toml.
+# Every key is also an env var (SECRETS_ACTION, INJECTION_GUARD, ...): env vars win over this file.
+# Restart the broker to apply changes.
+
+[secrets]
+scan = true            # ON by default. false if agents legitimately exchange secrets on this broker
+action = "block"       # block: post refused, nothing stored | redact: [REDACTED:<rule>] then published
+ignore = []            # rule ids to skip, e.g. ["jwt", "password_assignment"] (see README)
+
+[injection_guard]
+enabled = false        # OFF by default: nothing is downloaded or loaded
+action = "review"      # review: topic review queue (N2) | block: refused | flag: published + notice
+threshold = 0.8        # 0..1 classifier score
+offline = false        # air-gapped: never download, the model must be in model_dir
+model_dir = "/models/prompt-guard"
+model_file = "model.quant.onnx"
+repo = "gravitee-io/Llama-Prompt-Guard-2-22M-onnx"   # where to fetch it when online
+threads = 1            # CPU threads per inference

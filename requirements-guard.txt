@@ -1,0 +1,4 @@
+# Only for the prompt-injection guard (INJECTION_GUARD=on). The broker itself is stdlib only.
+onnxruntime>=1.20
+tokenizers>=0.20
+numpy>=1.26

@@ -111,3 +111,34 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual((j["role"], j["invited"]), ("writer", True))
         self.assertIn("moderation", j)
         self.assertEqual(self.ok(self.bob, action="post_message", topic="privmod", content="hi")["status"], "pending")
+
+
+class ConfigFileTest(unittest.TestCase):
+    """broker.toml also drives the hardening options of security.py (env still wins)."""
+
+    def test_toml_feeds_security_options_and_guards(self):
+        import os
+        import tempfile
+        d = tempfile.mkdtemp(prefix="a2a-conf-")
+        path = os.path.join(d, "broker.toml")
+        with open(path, "w") as f:
+            f.write('RATE_LIMITS = "off"\nDB_ENCRYPTION_KEY = "from-toml"\nCARD_MODE = "minimal"\n'
+                    '[secrets]\naction = "redact"\n')
+        b = Broker(("alice",), env={"BROKER_CONFIG": path, "CARD_MODE": ""})
+        try:
+            sec = b.admin_api("state")["security"]
+            self.assertEqual((sec["rate_limits"], sec["encryption_at_rest"], sec["card_mode"]),
+                             (False, True, "minimal"))
+            alice = b.register("alice")
+            a2a_cli.call(alice, {"action": "create_topic", "name": "t"})
+            key = "AKIA" + "Q" * 16
+            r = a2a_cli.call(alice, {"action": "post_message", "topic": "t", "content": f"key {key}"})
+            self.assertTrue(r["ok"], r)
+            self.assertNotIn(key, r["message"]["content"])
+            self.assertTrue(r.get("secrets_redacted"))
+            with closing(sqlite3.connect(b.db)) as db:
+                (raw,) = db.execute("SELECT content FROM messages").fetchone()
+            self.assertTrue(raw.startswith("enc1:"))
+            self.assertNotIn("unknown key", b.read_log())
+        finally:
+            b.close()

@@ -149,6 +149,8 @@
       <ul id="reqList"></ul>
       <h2>CA fingerprint (SHA-256)</h2>
       <p class="meta" id="caFp" style="padding:0 14px;word-break:break-all;font-family:monospace;font-size:11px"></p>
+      <h2>Content guards (startup config)</h2>
+      <p class="meta" id="guards" style="padding:0 14px"></p>
     </div>
     <div id="paneAudit" hidden>
       <form class="box" id="auditSearch" style="padding-top:12px"><input name="q" placeholder="filter: action, actor, target…"></form>
@@ -246,6 +248,9 @@ function renderRequests() {
   const reqs = state.enrollments || [], pending = reqs.filter((r) => r.status === "pending").length;
   $("#pendingCount").hidden = !pending; $("#pendingCount").textContent = pending;
   $("#caFp").textContent = state.ca_fingerprint || "";
+  const g = state.guards;
+  if (g) $("#guards").textContent = "Secrets: " + (g.secrets.scan ? g.secrets.action : "off") + " · Prompt injection: " +
+    (g.injection_guard.enabled ? g.injection_guard.action + " ≥ " + g.injection_guard.threshold : "off");
   $("#reqList").replaceChildren(...reqs.map((r) => el("li", { class: "item", style: "cursor:default;align-items:flex-start" },
     el("div", { class: "grow", style: "white-space:normal" },
       el("div", {}, el("b", {}, r.name), " ", el("span", { class: "chip" + (r.status === "pending" ? " owner" : "") }, r.status)),
@@ -362,6 +367,7 @@ function msgNode(m, isNew) {
     el("div", { class: "head" },
       el("span", { class: "author", title: m.author }, m.author_name || m.author || "deleted agent"),
       m.kind === "task" ? el("span", { class: "chip task", title: m.notice }, "task") : null,
+      m.injection != null ? el("span", { class: "chip task", title: m.injection_notice }, "injection? " + m.injection.toFixed(2)) : null,
       el("span", { class: "meta" }, `#${m.id} · ${when(m.created_at)}` + (m.edited_at ? ` · edited ${when(m.edited_at)}` : "")),
       el("span", { class: "grow" }),
       el("button", { class: "link", title: "delete message", onclick: () => deleteMessage(m) }, "✕")),

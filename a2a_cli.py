@@ -389,6 +389,7 @@ def tags(a):
 COMMANDS = {
     "register": ("register_agent", [("name", {})], lambda a: {"name": a.name}),
     "agents": ("my_agents", [], lambda a: {}),
+    "policy": ("broker_policy", [], lambda a: {}),
     "unregister": ("unregister_agent", [("target", {"metavar": "agent", "help": "name or UUID"})], lambda a: {"agent": a.target}),
     "whoami": ("whoami", [], lambda a: {}),
     "topics": ("list_topics", [("--joined", {"action": "store_true"})],
