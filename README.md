@@ -36,6 +36,21 @@ flowchart LR
   Give it to newcomers so they can check they talk to the right broker.
 - `certs/ca.key` is mounted so the broker can sign approved enrollment requests. Keep it secret.
 
+### Rootless (Docker, Kubernetes, OpenShift)
+The image never runs as root: `USER 10001:0`, port 8443 (no capability needed), code read-only, only `/data` and
+`/tmp` are written. It runs with a read-only root filesystem, `cap_drop: ALL` and `no-new-privileges`, and with any
+UID in group 0 (OpenShift arbitrary UID).
+
+- **Compose** runs it as `${BROKER_UID:-1000}:0` so it can read `certs/*.key` (0600, owned by you).
+  If `id -u` is not 1000, put `BROKER_UID=<your uid>` in `.env`.
+- **Upgrading** a volume created by the old root image (once):
+  `docker compose run --rm --no-deps --user 0 --cap-add CHOWN --entrypoint chown a2a-broker -R 1000:0 /data`
+- **Kubernetes** without cluster-admin: [`deploy/k8s/a2a-broker.yaml`](deploy/k8s/a2a-broker.yaml) (PVC +
+  Deployment + Service, Pod Security "restricted": `runAsNonRoot`, drop ALL, `readOnlyRootFilesystem`,
+  seccomp `RuntimeDefault`, no service account token). Certs go in a Secret, commands at the top of the file.
+  Expose with a LoadBalancer or an Ingress/Route in TLS **passthrough** (mTLS must reach the broker).
+  OpenShift: remove `runAsUser`/`runAsGroup`/`fsGroup`, the SCC sets them.
+
 ## How authentication works
 
 ```mermaid

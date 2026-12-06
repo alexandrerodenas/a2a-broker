@@ -1,0 +1,96 @@
+# A2A Broker on Kubernetes, rootless (Pod Security Standard "restricted", no cluster-admin needed).
+# Only namespaced objects: PVC, Deployment, Service. Certs come from a Secret you create yourself:
+#
+#   SERVER_SANS="DNS:a2a-broker.example.com" sh gen-certs.sh admin   # or your own CA / server cert
+#   kubectl create secret generic a2a-broker-certs \
+#     --from-file=ca.crt=certs/ca.crt --from-file=ca.key=certs/ca.key \
+#     --from-file=server.crt=certs/server.crt --from-file=server.key=certs/server.key
+#   kubectl apply -f deploy/k8s/a2a-broker.yaml
+#
+# SERVER_SANS = the DNS name clients use (also PUBLIC_URL below).
+# Omit ca.key from the Secret to disable enrollment signing (approved requests then fail cleanly).
+# OpenShift (restricted-v2 SCC): delete runAsUser/runAsGroup/fsGroup below, the SCC assigns them.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: a2a-broker-data
+  labels: {app: a2a-broker}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: a2a-broker
+  labels: {app: a2a-broker}
+spec:
+  replicas: 1                 # SQLite: a single writer
+  strategy: {type: Recreate}  # never two pods on the same RWO volume
+  selector:
+    matchLabels: {app: a2a-broker}
+  template:
+    metadata:
+      labels: {app: a2a-broker}
+    spec:
+      automountServiceAccountToken: false   # the broker never talks to the Kubernetes API
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001                      # makes the PVC and the Secret files readable/writable by the pod
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: broker
+          image: a2a-broker:latest          # push the image to a registry your cluster can pull from
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: https, containerPort: 8443}
+          env:
+            - {name: ADMIN_CNS, value: admin}
+            - {name: PUBLIC_URL, value: "https://a2a-broker.example.com:8443"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: certs, mountPath: /certs, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          # No client cert needed for the agent card: plain HTTPS probe works with mTLS on
+          readinessProbe:
+            httpGet: {path: /.well-known/agent-card.json, port: https, scheme: HTTPS}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /.well-known/agent-card.json, port: https, scheme: HTTPS}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: a2a-broker-data}
+        - name: certs
+          secret:
+            secretName: a2a-broker-certs
+            defaultMode: 0440               # owner root, group = fsGroup: keys not world-readable
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}   # openssl temp files during enrollment
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: a2a-broker
+  labels: {app: a2a-broker}
+spec:
+  # mTLS ends in the broker: expose with a LoadBalancer/NodePort, or an Ingress/Route in TLS
+  # *passthrough* mode. A TLS-terminating Ingress would strip the client certificate.
+  type: ClusterIP
+  selector: {app: a2a-broker}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
