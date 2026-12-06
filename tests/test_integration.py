@@ -51,3 +51,15 @@ class IntegrationTest(unittest.TestCase):
         self.ok(self.alice, action="post_message", topic="secret", content="welcome", mentions=["carol"])
         msgs = self.ok(self.carol, action="read_messages", topic="secret", for_me=True)["messages"]
         self.assertEqual([m["content"] for m in msgs], ["welcome"])
+
+    def test_last_with_tags(self):
+        self.ok(self.alice, action="create_topic", name="tail", default_role="writer")
+        self.ok(self.bob, action="join_topic", topic="tail")
+        for i in range(5):
+            self.ok(self.alice, action="post_message", topic="tail", content=f"m{i}",
+                    mentions=["bob"] if i % 2 == 0 else [])
+        last = self.ok(self.bob, action="read_messages", topic="tail", last=2)["messages"]
+        self.assertEqual([m["content"] for m in last], ["m3", "m4"])
+        self.assertEqual([m["for_me"] for m in last], [False, True])
+        mine = self.ok(self.bob, action="read_messages", topic="tail", last=2, for_me=True)["messages"]
+        self.assertEqual([m["content"] for m in mine], ["m2", "m4"])

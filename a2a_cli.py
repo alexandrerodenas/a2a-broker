@@ -70,13 +70,15 @@ def call(s, args):
     return resp["result"]["message"]["parts"][0]["data"]
 
 
-def watch(s, topic, after=None, exec_cmd=None, mine=False):
+def watch(s, topic, after=None, exec_cmd=None, mine=False, last=None):
     """Stream topic events (SSE) as JSON lines; reconnect with backlog after a drop."""
     last_id, delay, first = after, 1, True
     while True:
         args = {"action": "watch_topic", "topic": topic, "for_me": mine}
         if last_id is not None:
             args["after_id"] = last_id
+        elif last is not None:
+            args["last"] = last  # first connection only: replay the N most recent
         body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendStreamingMessage",
                 "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
                                        "parts": [{"data": args, "mediaType": "application/json"}]}}}
@@ -411,8 +413,11 @@ COMMANDS = {
     "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"}), TAG_ARG],
              lambda a: {"topic": a.topic, "content": content_arg(a.content), **tags(a)}),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
-                               ("--limit", {"type": int, "default": 50}), MINE_ARG],
-             lambda a: {"topic": a.topic, "after_id": a.after, "limit": a.limit, "for_me": a.mine}),
+                               ("--limit", {"type": int, "default": 50}), MINE_ARG,
+                               ("--last", {"type": int, "nargs": "?", "const": 1, "metavar": "N",
+                                           "help": "only the N most recent messages (default 1)"})],
+             lambda a: {"topic": a.topic, "last": a.last, "for_me": a.mine} if a.last is not None
+             else {"topic": a.topic, "after_id": a.after, "limit": a.limit, "for_me": a.mine}),
     "get": ("read_message", [("id", {"type": int})], lambda a: {"id": a.id}),
     "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"}), TAG_ARG,
                               ("--no-tags", {"action": "store_true", "help": "remove all tags"})],
@@ -493,6 +498,8 @@ def main():
     wp = sub.add_parser("watch", parents=[common], help="stream new messages of a topic as JSON lines")
     wp.add_argument("topic")
     wp.add_argument("--after", type=int, help="also replay messages with id > AFTER")
+    wp.add_argument("--last", type=int, nargs="?", const=1, metavar="N",
+                    help="also replay the N most recent messages first (default 1)")
     wp.add_argument("--exec", dest="exec_cmd", help="shell command run for each event (event JSON on stdin)")
     wp.add_argument(*MINE_ARG[0:1], **MINE_ARG[1])
     for name, (_, params, _) in COMMANDS.items():
@@ -550,7 +557,7 @@ def main():
     if a.cmd == "card":
         out(http(s, "/.well-known/agent-card.json"))
     if a.cmd == "watch":
-        sys.exit(watch(s, a.topic, a.after, a.exec_cmd, a.mine))
+        sys.exit(watch(s, a.topic, a.after, a.exec_cmd, a.mine, a.last))
 
     action, _, build = COMMANDS[a.cmd]
     args = build(a)

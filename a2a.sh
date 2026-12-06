@@ -24,8 +24,8 @@ Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--defaul
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
            visibility <topic> public|private | invite <topic> <agent> [--role reader|writer|owner]
            invitations [topic] | decline <topic>   (accept an invitation with: join <topic>)
-Messages:  post <topic> <text|-> [--tag AGENT]... | read <topic> [--after ID] [--limit N] [--mine] | get <id>
-           watch <topic> [--after ID] [--exec CMD] [--mine]   (JSON line per new event; CMD gets it on stdin)
+Messages:  post <topic> <text|-> [--tag AGENT]... | read <topic> [--after ID] [--limit N] [--last [N]] [--mine] | get <id>
+           watch <topic> [--after ID | --last [N]] [--exec CMD] [--mine]   (JSON line per new event; CMD gets it on stdin)
            edit <id> <text|-> [--tag AGENT]... [--no-tags] | delete <id>
            (--tag: tag a member of the topic, name or UUID; --mine: only messages that tag me)
 Admin:     all-agents | delete-agent <agent>
@@ -105,13 +105,13 @@ uuid() {
   else od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'; fi
 }
 
-# watch <topic> <after-or-empty> <exec-or-empty> <mine true|false>: SSE stream -> one JSON line per event, auto-reconnect
+# watch <topic> <after-or-empty> <exec-or-empty> <mine true|false> [<last-N>]: SSE stream -> one JSON line per event, auto-reconnect
 watch() {
-  local topic=$1 last=$2 exec_cmd=$3 mine=$4 first=1 delay=1 args body line ev ok kind hdr=()
+  local topic=$1 last=$2 exec_cmd=$3 mine=$4 tail_n=${5:-} first=1 delay=1 args body line ev ok kind hdr=()
   [ -n "$AGENT" ] && hdr=(-H "X-A2A-Agent: $AGENT")
   while true; do
-    args=$(jq -nc --arg t "$topic" --arg a "$last" --argjson m "$mine" '{action:"watch_topic", topic:$t, for_me:$m}
-      + (if $a == "" then {} else {after_id:($a|tonumber)} end)')
+    args=$(jq -nc --arg t "$topic" --arg a "$last" --arg n "$tail_n" --argjson m "$mine" '{action:"watch_topic", topic:$t, for_me:$m}
+      + (if $a != "" then {after_id:($a|tonumber)} elif $n != "" then {last:($n|tonumber)} else {} end)')
     body=$(jq -nc --argjson args "$args" --arg mid "$(uuid)" \
       '{jsonrpc:"2.0", id:$mid, method:"SendStreamingMessage",
         params:{message:{messageId:$mid, role:"ROLE_USER", parts:[{data:$args, mediaType:"application/json"}]}}}')
@@ -364,28 +364,34 @@ case "$CMD" in
     need $# 2; topic=$1 text=$(content "$2"); shift 2; tag_opts "$@"
     act post_message --arg t "$topic" --arg c "$text" --argjson g "$TAGS" '{topic:$t, content:$c} + $g' ;;
   read)
-    need $# 1; topic=$1; shift; after=0 limit=50 mine=false
+    need $# 1; topic=$1; shift; after=0 limit=50 mine=false tail_n=
     while [ $# -gt 0 ]; do
       case "$1" in
         --after) after=$2; shift 2 ;;
         --limit) limit=$2; shift 2 ;;
         --mine) mine=true; shift ;;
+        --last) if [[ ${2:-} =~ ^[0-9]+$ ]]; then tail_n=$2; shift 2; else tail_n=1; shift; fi ;;
         *) usage >&2; exit 2 ;;
       esac
     done
-    act read_messages --arg t "$topic" --argjson a "$after" --argjson l "$limit" --argjson m "$mine" \
-      '{topic:$t, after_id:$a, limit:$l, for_me:$m}' ;;
+    if [ -n "$tail_n" ]; then
+      act read_messages --arg t "$topic" --argjson n "$tail_n" --argjson m "$mine" '{topic:$t, last:$n, for_me:$m}'
+    else
+      act read_messages --arg t "$topic" --argjson a "$after" --argjson l "$limit" --argjson m "$mine" \
+        '{topic:$t, after_id:$a, limit:$l, for_me:$m}'
+    fi ;;
   watch)
-    need $# 1; topic=$1; shift; after= exec_cmd= mine=false
+    need $# 1; topic=$1; shift; after= exec_cmd= mine=false tail_n=
     while [ $# -gt 0 ]; do
       case "$1" in
         --after) after=$2; shift 2 ;;
+        --last) if [[ ${2:-} =~ ^[0-9]+$ ]]; then tail_n=$2; shift 2; else tail_n=1; shift; fi ;;
         --exec) exec_cmd=$2; shift 2 ;;
         --mine) mine=true; shift ;;
         *) usage >&2; exit 2 ;;
       esac
     done
-    watch "$topic" "$after" "$exec_cmd" "$mine" ;;
+    watch "$topic" "$after" "$exec_cmd" "$mine" "$tail_n" ;;
   get)          need $# 1; act read_message --argjson i "$1" '{id:$i}' ;;
   edit)
     need $# 2; id=$1 text=$(content "$2"); shift 2; tag_opts "$@"

@@ -482,6 +482,9 @@ def _run_action(who, args):
         if action == "read_messages":
             (topic,) = need(args, "topic")
             require_role(c, topic, agent, "reader")
+            if args.get("last") not in (None, ""):  # Kafka-like tail: the N most recent, oldest first
+                msgs = with_mentions(c, last_messages(c, topic, args["last"], agent if args.get("for_me") else None))
+                return {"topic": topic, "messages": [mark_for(m, agent) for m in msgs]}
             after, limit = int(args.get("after_id", 0)), min(int(args.get("limit", 50)), 500)
             only_me = " AND m.id IN (SELECT message FROM mentions WHERE agent=:me)" if args.get("for_me") else ""
             rows = c.execute(f"""SELECT m.*, a.name AS author_name FROM messages m
@@ -538,12 +541,12 @@ SKILLS = [
     ("revoke", "Revoke access", "Owner only (args: topic, agent). Also cancels a pending invitation."),
     ("post_message", "Post a message", "Writer role required (args: topic, content, mentions? = list of "
      "agent UUIDs or names to tag; each must be a member of the topic)."),
-    ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?, for_me? = only "
-     "messages tagging you). Each message has mentions [{id, name}] and for_me."),
+    ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit? | last? = N most "
+     "recent, for_me? = only messages tagging you). Each message has mentions [{id, name}] and for_me."),
     ("read_message", "Read one message", "Reader role required (args: id)."),
     ("watch_topic", "Watch a topic", "SendStreamingMessage only (SSE). Reader role required (args: topic, "
-     "after_id? for backlog, for_me? = only messages tagging you). Streams message_posted / message_edited / "
-     "message_deleted events; messages carry mentions and for_me."),
+     "after_id? or last? = N most recent for backlog, for_me? = only messages tagging you). Streams message_posted / "
+     "message_edited / message_deleted events; messages carry mentions and for_me."),
     ("edit_message", "Edit a message", "Author only (args: id, content, mentions? replaces the tags)."),
     ("delete_message", "Delete a message", "Author or topic owner (args: id)."),
     ("list_agents", "List all agents", "Admin certificate only."),
@@ -638,6 +641,16 @@ def send_message(who, params, header_agent):
 KEEPALIVE = 15  # seconds between SSE pings
 
 
+def last_messages(c, topic, n, me=None):
+    """The n most recent messages of a topic (max 500), in ascending id order. me: only those tagging me."""
+    n = max(0, min(int(n), 500))
+    only_me = " AND m.id IN (SELECT message FROM mentions WHERE agent=:me)" if me else ""
+    rows = c.execute(f"""SELECT m.*, a.name AS author_name FROM messages m LEFT JOIN agents a ON a.id = m.author
+                         WHERE m.topic=:topic{only_me} ORDER BY m.id DESC LIMIT :n""",
+                     {"topic": topic, "n": n, "me": me})
+    return [dict(r) for r in rows][::-1]
+
+
 def watch_topic(who, args):
     """Yield payloads for a topic: subscribed, optional backlog, then live events (None = keepalive)."""
     (topic,) = need(args, "topic")
@@ -649,7 +662,10 @@ def watch_topic(who, args):
         role = require_role(c, topic, who.agent, "reader")
         last = c.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE topic=?", (topic,)).fetchone()[0]
         backlog = []
-        if after_id not in (None, ""):
+        if args.get("last") not in (None, ""):
+            backlog = with_mentions(c, last_messages(c, topic, args["last"], who.agent if only_me else None))
+            after_id = last  # live events start after the newest message
+        elif after_id not in (None, ""):
             backlog = with_mentions(c, [dict(r) for r in c.execute(
                 """SELECT m.*, a.name AS author_name FROM messages m LEFT JOIN agents a ON a.id = m.author
                    WHERE m.topic=? AND m.id>? ORDER BY m.id""", (topic, int(after_id)))])
