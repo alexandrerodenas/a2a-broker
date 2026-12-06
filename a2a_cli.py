@@ -8,12 +8,19 @@ returns its UUID; the CLI selects it automatically (`a2a use <name|uuid>` to swi
 Settings, by priority: flags > env (A2A_URL, A2A_CERT, A2A_KEY, A2A_CA, A2A_AGENT) > saved login.
 `a2a login` checks the certificate against the broker and saves the settings to
 ~/.config/a2a/config.json (Windows: %APPDATA%/a2a/config.json), readable only by you.
+
+Files: `a2a post <topic> [text] --file PATH` sends A2A file parts; `a2a get-file <id>` saves a received
+file under <config dir>/inbox/ without execute permission. Nothing received is ever executed.
+Only agents reported as sandboxed receive files (`a2a sandbox` detects and reports it).
 """
 import argparse
+import base64
 import glob
 import hashlib
 import json
+import mimetypes
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -59,14 +66,136 @@ def http(s, path, body=None):
         return {"error": {"message": f"cannot reach {url}: {reason}"}}
 
 
-def call(s, args):
+def call(s, args, extra_parts=None, want_parts=False):
+    parts = [{"data": args, "mediaType": "application/json"}] + list(extra_parts or [])
     body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendMessage",
-            "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
-                                   "parts": [{"data": args, "mediaType": "application/json"}]}}}
+            "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER", "parts": parts}}}
     resp = http(s, "/", body)
     if "error" in resp:
-        return {"ok": False, "error": resp["error"]["message"]}
-    return resp["result"]["message"]["parts"][0]["data"]
+        result, rest_parts = {"ok": False, "error": resp["error"]["message"]}, []
+    else:
+        result, *rest_parts = resp["result"]["message"]["parts"]
+        result = result["data"]
+    return (result, rest_parts) if want_parts else result
+
+
+# ---------------------------------------------------------------- sandbox detection + files
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def detect_sandbox():
+    """Best-effort local detection. Returns (sandboxed, evidence). Markers prove isolation of THIS process
+    from the host only roughly (a privileged container is not a sandbox), and the broker cannot verify them."""
+    yes, notes = [], []
+    if sys.platform.startswith("linux"):
+        if "microsoft" in _read("/proc/version").lower() or os.environ.get("WSL_DISTRO_NAME"):
+            notes.append("wsl: not a sandbox (Windows drives and executables are reachable)")
+        for path, label in (("/.dockerenv", "docker"), ("/run/.containerenv", "podman"), ("/.flatpak-info", "flatpak")):
+            if os.path.exists(path):
+                yes.append(f"{label} ({path})")
+        if os.environ.get("container"):
+            yes.append(f"container={os.environ['container']} (env)")
+        if os.environ.get("KUBERNETES_SERVICE_HOST"):
+            yes.append("kubernetes pod (env)")
+        cgroup = _read("/proc/1/cgroup")
+        for marker in ("docker", "kubepods", "containerd", "libpod", "lxc"):
+            if marker in cgroup:
+                yes.append(f"cgroup: {marker}")
+        if yes and os.path.exists("/var/run/docker.sock"):
+            notes.append("/var/run/docker.sock is reachable: the container can control the host, not a sandbox")
+            yes = []
+        if not yes and re.search(r"^flags\s*:.*\bhypervisor\b", _read("/proc/cpuinfo"), re.M):
+            notes.append("virtual machine (hypervisor flag): not counted, declare it if this VM is disposable")
+    elif sys.platform == "darwin":
+        if os.environ.get("APP_SANDBOX_CONTAINER_ID"):
+            yes.append("macOS App Sandbox (APP_SANDBOX_CONTAINER_ID)")
+        try:
+            import ctypes
+            lib = ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib")
+            if lib.sandbox_check(os.getpid(), None, 0) == 1:
+                yes.append("macOS seatbelt (sandbox_check)")
+        except (OSError, AttributeError):
+            pass
+    elif os.name == "nt":
+        if os.environ.get("USERNAME", "").lower() == "wdagutilityaccount":
+            yes.append("Windows Sandbox (WDAGUtilityAccount)")
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32, adv = ctypes.windll.kernel32, ctypes.windll.advapi32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            token, val, size = wintypes.HANDLE(), wintypes.DWORD(), wintypes.DWORD()
+            if adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)) and \
+                    adv.GetTokenInformation(token, 29, ctypes.byref(val), 4, ctypes.byref(size)) and val.value:
+                yes.append("Windows AppContainer (token)")
+        except (OSError, AttributeError):
+            pass
+    return bool(yes), yes + notes
+
+
+def sandbox_report(declare=None):
+    """Status sent to the broker: detected markers, or the user's declaration (yes/no)."""
+    detected, evidence = detect_sandbox()
+    if declare is not None:
+        return {"sandboxed": declare == "yes", "source": "declared", "evidence": evidence}
+    return {"sandboxed": detected, "source": "detected", "evidence": evidence}
+
+
+def file_part(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    name = os.path.basename(path)
+    return {"raw": base64.b64encode(data).decode(), "filename": name,
+            "mediaType": mimetypes.guess_type(name)[0] or "application/octet-stream"}
+
+
+def inbox_dir():
+    return os.path.join(os.path.dirname(config_path()), "inbox")
+
+
+def get_file(s, fid, directory=None, keep_name=False):
+    """Download a file into a dedicated folder, never executable, never run."""
+    me = call(s, {"action": "whoami"})
+    if not me.get("ok"):
+        return me
+    status = me["agent"]["sandbox"]
+    if status["source"] == "detected" and status["sandboxed"] and not detect_sandbox()[0]:
+        return {"ok": False, "error": "this agent was registered from a sandbox, but no sandbox is detected here: "
+                "run `a2a sandbox` from where the agent really runs"}
+    result, parts = call(s, {"action": "get_file", "id": fid}, want_parts=True)
+    if not result.get("ok"):
+        return result
+    meta = result["file"]
+    raw = next((p for p in parts if "raw" in p), None)
+    if not raw:
+        return {"ok": False, "error": "the broker sent no file part"}
+    data = base64.b64decode(raw["raw"])
+    if hashlib.sha256(data).hexdigest() != meta["sha256"]:
+        return {"ok": False, "error": "sha256 mismatch: file discarded"}
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", os.path.basename(meta["name"])).strip(" .") or "file"
+    if meta.get("looks_executable") and not keep_name:
+        name += ".untrusted"  # no runnable extension: running it takes a deliberate rename
+    folder = os.path.join(directory or inbox_dir(), meta["id"])
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    if os.name == "nt":  # Mark of the Web: Windows treats the file as downloaded from the Internet
+        try:
+            with open(path + ":Zone.Identifier", "w") as f:
+                f.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+        except OSError:
+            pass
+    else:
+        os.chmod(path, 0o600)
+    return {"ok": True, "path": path, "file": meta, "notice": result["notice"]}
 
 
 def watch(s, topic, after=None, exec_cmd=None):
@@ -306,7 +435,9 @@ def kv(pairs):
 
 # command -> (action, [(arg, kwargs)...], builder(ns) -> dict of action args)
 COMMANDS = {
-    "register": ("register_agent", [("name", {})], lambda a: {"name": a.name}),
+    "register": ("register_agent", [("name", {}), ("--sandboxed", {"choices": ["yes", "no"],
+                 "help": "declare the sandbox status instead of detecting it"})],
+                 lambda a: {"name": a.name, "sandbox": sandbox_report(a.sandboxed)}),
     "agents": ("my_agents", [], lambda a: {}),
     "unregister": ("unregister_agent", [("target", {"metavar": "agent", "help": "name or UUID"})], lambda a: {"agent": a.target}),
     "whoami": ("whoami", [], lambda a: {}),
@@ -325,7 +456,8 @@ COMMANDS = {
                         ("role", {"choices": ["reader", "writer", "owner"]})],
               lambda a: {"topic": a.topic, "agent": a.target, "role": a.role}),
     "revoke": ("revoke", [("topic", {}), ("target", {"metavar": "agent"})], lambda a: {"topic": a.topic, "agent": a.target}),
-    "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"})],
+    "post": ("post_message", [("topic", {}), ("content", {"nargs": "?", "default": "", "help": "text, or - for stdin"}),
+                              ("--file", {"action": "append", "default": [], "help": "attach a file (repeatable)"})],
              lambda a: {"topic": a.topic, "content": content_arg(a.content)}),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
                                ("--limit", {"type": int, "default": 50})],
@@ -403,6 +535,15 @@ def main():
     sp_ = sub.add_parser("enroll-status", help="check an enrollment; installs the cert and logs in once approved")
     sp_.add_argument("enroll_name", metavar="name", nargs="?")
     sp_.add_argument("--wait", action="store_true", help="poll until the admin decides")
+    sbp = sub.add_parser("sandbox", parents=[common],
+                         help="detect whether this process runs in a sandbox and report it for the current agent")
+    sbp.add_argument("--declare", choices=["yes", "no"], help="declare the status instead of detecting it")
+    sbp.add_argument("--check", action="store_true", help="only show the local detection, send nothing")
+    gp = sub.add_parser("get-file", parents=[common], help="download a received file (never executed)")
+    gp.add_argument("file_id")
+    gp.add_argument("--dir", help="target folder (default: <config dir>/inbox)")
+    gp.add_argument("--keep-name", action="store_true",
+                    help="keep a runnable extension (default: executable-like files get .untrusted appended)")
     wp = sub.add_parser("watch", parents=[common], help="stream new messages of a topic as JSON lines")
     wp.add_argument("topic")
     wp.add_argument("--after", type=int, help="also replay messages with id > AFTER")
@@ -457,12 +598,20 @@ def main():
         out(http(s, "/.well-known/agent-card.json"))
     if a.cmd == "watch":
         sys.exit(watch(s, a.topic, a.after, a.exec_cmd))
+    if a.cmd == "sandbox":
+        report = sandbox_report(a.declare)
+        if a.check:
+            out({"ok": True, **report})
+        out(call(s, {"action": "set_sandbox", **report}))
+    if a.cmd == "get-file":
+        out(get_file(s, a.file_id, a.dir, a.keep_name))
 
     action, _, build = COMMANDS[a.cmd]
     args = build(a)
     if action:
         args = {"action": action, **args}
-    result = call(s, args)
+    parts = [file_part(f) for f in getattr(a, "file", None) or []]
+    result = call(s, args, parts)
     if action == "register_agent" and result.get("ok") and not (getattr(a, "agent", None) or os.environ.get("A2A_AGENT")):
         if cfg:  # logged in: make the new agent the current one
             save_config({**{k: cfg.get(k) for k in SETTINGS}, "agent": result["agent"]["id"]})

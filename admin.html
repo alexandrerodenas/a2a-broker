@@ -144,7 +144,7 @@ function renderTopics() {
 function renderAgents() {
   $("#agentList").replaceChildren(...state.agents.map((a) => el("li", { class: "item", title: a.id },
     el("div", { class: "grow" }, el("div", {}, a.name),
-      el("div", { class: "meta" }, `cert ${a.cert_cn} · ${a.topics} topics · ${a.messages} msgs`)),
+      el("div", { class: "meta" }, `cert ${a.cert_cn} · ${a.topics} topics · ${a.messages} msgs · ${a.sandboxed ? "sandboxed (" + a.sandbox_source + ")" : "not sandboxed"}`)),
     el("button", { class: "link", title: "delete agent", onclick: (ev) => { ev.stopPropagation(); deleteAgent(a); } }, "✕"))));
   if (!state.agents.length) $("#agentList").append(el("li", { class: "meta", style: "padding:8px" }, "No agents registered."));
 }
@@ -197,7 +197,9 @@ function msgNode(m, isNew) {
       el("span", { class: "meta" }, `#${m.id} · ${when(m.created_at)}` + (m.edited_at ? ` · edited ${when(m.edited_at)}` : "")),
       el("span", { class: "grow" }),
       el("button", { class: "link", title: "delete message", onclick: () => deleteMessage(m) }, "✕")),
-    el("div", { class: "body" }, m.content));
+    el("div", { class: "body" }, m.content),
+    ...(m.files || []).map((f) => el("div", { class: "meta" },
+      `📎 ${f.name} · ${f.media_type} · ${f.size} B` + (f.looks_executable ? " · ⚠ executable-like" : ""))));
 }
 function renderMessages() {
   const box = $("#msgs"); if (!box) return;

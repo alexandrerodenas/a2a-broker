@@ -18,11 +18,13 @@ usage: a2a.sh [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|U
 Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--wait] | enroll-status [name] [--wait]
            (get a client certificate signed by the broker after admin approval; needs openssl)
 Session:   login | logout | use <agent> | card
-Agents:    register <name> | agents | unregister <agent> | whoami
+Agents:    register <name> [--sandboxed yes|no] | agents | unregister <agent> | whoami
+           sandbox [--declare yes|no] [--check]   (detect/report if this agent runs in a sandbox)
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
-Messages:  post <topic> <text|-> | read <topic> [--after ID] [--limit N] | get <id>
+Messages:  post <topic> [text|-] [--file PATH ...] | read <topic> [--after ID] [--limit N] | get <id>
+           get-file <file-id> [--dir DIR] [--keep-name]   (saved without exec permission, never run)
            watch <topic> [--after ID] [--exec CMD]   (JSON line per new event; CMD gets it on stdin)
            edit <id> <text|-> | delete <id>
 Admin:     all-agents | delete-agent <agent>
@@ -100,6 +102,84 @@ call() {
 uuid() {
   if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
   else od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'; fi
+}
+
+# rpc_body <args-json> [file...] -> JSON-RPC SendMessage body on stdout, files as A2A raw parts
+rpc_body() {
+  local args=$1 f tmp parts='[]'; shift
+  for f in "$@"; do
+    [ -f "$f" ] || die "no such file: $f"
+    tmp=$(mktemp); base64 < "$f" | tr -d '\n' > "$tmp"
+    parts=$(jq -c --rawfile b "$tmp" --arg n "$(basename "$f")" '. + [{raw:$b, filename:$n, mediaType:"application/octet-stream"}]' <<<"$parts")
+    rm -f "$tmp"
+  done
+  jq -nc --argjson args "$args" --argjson extra "$parts" --arg mid "$(uuid)" \
+    '{jsonrpc:"2.0", id:$mid, method:"SendMessage",
+      params:{message:{messageId:$mid, role:"ROLE_USER", parts:([{data:$args, mediaType:"application/json"}] + $extra)}}}'
+}
+
+# raw_call <args-json> [file...] -> full JSON-RPC response (all parts)
+raw_call() {
+  local hdr=() tmp resp
+  [ -n "$AGENT" ] && hdr=(-H "X-A2A-Agent: $AGENT")
+  tmp=$(mktemp); rpc_body "$@" > "$tmp" || { rm -f "$tmp"; exit 1; }
+  resp=$(curl_tls -X POST "$URL/" -H "Content-Type: application/json" -H "A2A-Version: 1.0" \
+      "${hdr[@]+"${hdr[@]}"}" --data-binary "@$tmp" 2>&1) || { rm -f "$tmp"; die "cannot reach $URL/: ${resp##*curl: }"; }
+  rm -f "$tmp"; printf '%s' "$resp"
+}
+
+# detect_sandbox -> {sandboxed, evidence[]} (Linux markers only; the Python CLI also checks macOS/Windows)
+detect_sandbox() {
+  local yes=() notes=() m
+  if grep -qi microsoft /proc/version 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+    notes+=("wsl: not a sandbox (Windows drives and executables are reachable)"); fi
+  [ -e /.dockerenv ] && yes+=("docker (/.dockerenv)")
+  [ -e /run/.containerenv ] && yes+=("podman (/run/.containerenv)")
+  [ -e /.flatpak-info ] && yes+=("flatpak (/.flatpak-info)")
+  [ -n "${container:-}" ] && yes+=("container=$container (env)")
+  [ -n "${KUBERNETES_SERVICE_HOST:-}" ] && yes+=("kubernetes pod (env)")
+  for m in docker kubepods containerd libpod lxc; do
+    grep -q "$m" /proc/1/cgroup 2>/dev/null && yes+=("cgroup: $m"); done
+  if [ ${#yes[@]} -gt 0 ] && [ -e /var/run/docker.sock ]; then
+    notes+=("/var/run/docker.sock is reachable: the container can control the host, not a sandbox"); yes=(); fi
+  if [ ${#yes[@]} -eq 0 ] && grep -qE '^flags.*\bhypervisor\b' /proc/cpuinfo 2>/dev/null; then
+    notes+=("virtual machine (hypervisor flag): not counted, declare it if this VM is disposable"); fi
+  jq -nc --argjson s "$([ ${#yes[@]} -gt 0 ] && echo true || echo false)" \
+    '{sandboxed:$s, evidence:$ARGS.positional}' --args "${yes[@]+"${yes[@]}"}" "${notes[@]+"${notes[@]}"}"
+}
+
+sandbox_report() { # [yes|no] -> {sandboxed, source, evidence}
+  local d; d=$(detect_sandbox)
+  case "${1:-}" in
+    "") jq -c '. + {source:"detected"}' <<<"$d" ;;
+    yes|no) jq -c --argjson s "$([ "$1" = yes ] && echo true || echo false)" '{sandboxed:$s, source:"declared", evidence}' <<<"$d" ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+get_file() { # <id> <dir> <keep-name>
+  local fid=$1 dir=$2 keep=$3 me resp meta name folder path
+  me=$(call "$AGENT" '{"action":"whoami"}')
+  [ "$(jq -r .ok <<<"$me")" = "true" ] || out "$me"
+  if [ "$(jq -r '.agent.sandbox | "\(.source) \(.sandboxed)"' <<<"$me")" = "detected true" ] \
+      && [ "$(detect_sandbox | jq -r .sandboxed)" != "true" ]; then
+    die "this agent was registered from a sandbox, but no sandbox is detected here: run \`a2a.sh sandbox\` from where the agent really runs"
+  fi
+  resp=$(raw_call "$(jq -nc --arg i "$fid" '{action:"get_file", id:$i}')")
+  meta=$(jq -c 'if .error then {ok:false, error:.error.message} else .result.message.parts[0].data end' <<<"$resp")
+  [ "$(jq -r .ok <<<"$meta")" = "true" ] || out "$meta"
+  name=$(jq -r .file.name <<<"$meta" | tr -d '\n' | tr -c 'A-Za-z0-9._ -' '_'); name=${name#.}; name=${name:-file}
+  [ "$(jq -r .file.looks_executable <<<"$meta")" = "true" ] && [ -z "$keep" ] && name="$name.untrusted"
+  folder="${dir:-$(dirname "$CONFIG")/inbox}/$(jq -r .file.id <<<"$meta" | tr -d '\n' | tr -c 'A-Za-z0-9-' '_')"
+  (umask 077; mkdir -p "$folder")
+  path="$folder/$name"
+  [ ! -e "$path" ] || die "already downloaded: $path"
+  (umask 177; jq -r '.result.message.parts[1].raw' <<<"$resp" | base64 -d > "$path") || die "cannot decode the file"
+  chmod 600 "$path"
+  if [ "$( (sha256sum "$path" 2>/dev/null || shasum -a 256 "$path") | cut -d' ' -f1)" != "$(jq -r .file.sha256 <<<"$meta")" ]; then
+    rm -f "$path"; die "sha256 mismatch: file discarded"
+  fi
+  out "$(jq --arg p "$path" '{ok:true, path:$p, file, notice}' <<<"$meta")"
 }
 
 # watch <topic> <after-or-empty> <exec-or-empty>: SSE stream -> one JSON line per event, auto-reconnect
@@ -259,8 +339,9 @@ case "$CMD" in
     r=$(curl_tls "$URL/.well-known/agent-card.json") || die "cannot reach $URL"
     jq . <<<"$r" ;;
   register)
-    need $# 1
-    r=$(call "" "$(jq -nc --arg n "$1" '{action:"register_agent", name:$n}')")
+    need $# 1; name=$1; decl=
+    [ "${2:-}" = "--sandboxed" ] && decl=${3:-}
+    r=$(call "" "$(jq -nc --arg n "$name" --argjson sb "$(sandbox_report "$decl")" '{action:"register_agent", name:$n, sandbox:$sb}')")
     if [ "$(jq -r .ok <<<"$r")" = "true" ] && [ -z "$OPT_AGENT" ] && [ -z "${A2A_AGENT:-}" ] && [ -f "$CONFIG" ]; then
       id=$(jq -r .agent.id <<<"$r")
       save_config "$(cfg url)" "$(cfg cert)" "$(cfg key)" "$(cfg ca)" "$id"
@@ -270,6 +351,28 @@ case "$CMD" in
   agents)       act my_agents '{}' ;;
   unregister)   need $# 1; act unregister_agent --arg a "$1" '{agent:$a}' ;;
   whoami)       act whoami '{}' ;;
+  sandbox)
+    decl= check=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --declare) decl=$2; shift 2 ;;
+        --check) check=1; shift ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    rep=$(sandbox_report "$decl")
+    [ -z "$check" ] || out "$(jq '{ok:true} + .' <<<"$rep")"
+    act set_sandbox --argjson r "$rep" '$r' ;;
+  get-file)
+    need $# 1; fid=$1; shift; dir= keep=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dir) dir=$2; shift 2 ;;
+        --keep-name) keep=1; shift ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    get_file "$fid" "$dir" "$keep" ;;
   topics)       act list_topics --argjson j "$([ "${1:-}" = "--joined" ] && echo true || echo false)" '{joined_only:$j}' ;;
   create)
     need $# 1; name=$1; shift; desc= public=true role=writer
@@ -289,7 +392,17 @@ case "$CMD" in
   members)      need $# 1; act list_members --arg t "$1" '{topic:$t}' ;;
   grant)        need $# 3; act grant --arg t "$1" --arg a "$2" --arg r "$3" '{topic:$t, agent:$a, role:$r}' ;;
   revoke)       need $# 2; act revoke --arg t "$1" --arg a "$2" '{topic:$t, agent:$a}' ;;
-  post)         need $# 2; act post_message --arg t "$1" --arg c "$(content "$2")" '{topic:$t, content:$c}' ;;
+  post)
+    need $# 1; topic=$1; shift; text= files=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --file) files+=("$2"); shift 2 ;;
+        *) text=$(content "$1"); shift ;;
+      esac
+    done
+    resp=$(raw_call "$(jq -nc --arg t "$topic" --arg c "$text" '{action:"post_message", topic:$t, content:$c}')" \
+      "${files[@]+"${files[@]}"}")
+    out "$(jq 'if .error then {ok:false, error:.error.message} else .result.message.parts[0].data end' <<<"$resp")" ;;
   read)
     need $# 1; topic=$1; shift; after=0 limit=50
     while [ $# -gt 0 ]; do
