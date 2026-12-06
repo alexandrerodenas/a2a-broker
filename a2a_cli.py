@@ -361,6 +361,10 @@ def content_arg(value):
     return sys.stdin.read() if value == "-" else value
 
 
+def drop_none(d):
+    return {k: v for k, v in d.items() if v is not None}
+
+
 def kv(pairs):
     out = {}
     for p in pairs:
@@ -411,8 +415,14 @@ COMMANDS = {
     "invitations": ("list_invitations", [("topic", {"nargs": "?", "help": "a topic you own: its pending invitations"})],
                     lambda a: {"topic": a.topic} if a.topic else {}),
     "decline": ("decline_invitation", [("topic", {})], lambda a: {"topic": a.topic}),
-    "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"}), TAG_ARG],
-             lambda a: {"topic": a.topic, "content": content_arg(a.content), **tags(a)}),
+    "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"}), TAG_ARG,
+                              ("--task", {"action": "store_true", "help": "the message delegates a task"}),
+                              ("--ttl", {"type": int, "help": "task lifetime in seconds (default: broker's)"}),
+                              ("--certify", {"metavar": "TOKEN", "help": "certify the topic charter (token from "
+                                             "the charter_required answer)"})],
+             lambda a: drop_none({"topic": a.topic, "content": content_arg(a.content), **tags(a),
+                                  "task": a.task or None, "ttl": a.ttl if a.task else None,
+                                  "charter_token": a.certify})),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
                                ("--limit", {"type": int, "default": 50}), MINE_ARG,
                                ("--last", {"type": int, "nargs": "?", "const": 1, "metavar": "N",
@@ -421,10 +431,35 @@ COMMANDS = {
              else {"topic": a.topic, "after_id": a.after, "limit": a.limit, "for_me": a.mine}),
     "get": ("read_message", [("id", {"type": int})], lambda a: {"id": a.id}),
     "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"}), TAG_ARG,
-                              ("--no-tags", {"action": "store_true", "help": "remove all tags"})],
-             lambda a: {"id": a.id, "content": content_arg(a.content),
-                        **({"mentions": []} if a.no_tags else tags(a))}),
+                              ("--no-tags", {"action": "store_true", "help": "remove all tags"}),
+                              ("--certify", {"metavar": "TOKEN"})],
+             lambda a: drop_none({"id": a.id, "content": content_arg(a.content),
+                                  **({"mentions": []} if a.no_tags else tags(a)), "charter_token": a.certify})),
     "delete": ("delete_message", [("id", {"type": int})], lambda a: {"id": a.id}),
+    "moderation": ("get_moderation", [("topic", {})], lambda a: {"topic": a.topic}),
+    "moderate": ("set_moderation", [
+        ("topic", {}),
+        ("--charter", {"help": "charter text, - for stdin, '' for the default charter"}),
+        ("--charter-mode", {"choices": ["off", "first", "all"]}),
+        ("--review", {"help": "off, or comma list of tasks,quarantine,all"}),
+        ("--reviewer", {"choices": ["owner", "model"]}),
+        ("--tasks", {"choices": ["open", "delegants"]})],
+        lambda a: drop_none({"topic": a.topic, "charter": None if a.charter is None else content_arg(a.charter),
+                             "charter_mode": a.charter_mode, "review": a.review, "reviewer": a.reviewer,
+                             "tasks": a.tasks})),
+    "pending": ("list_pending", [("topic", {})], lambda a: {"topic": a.topic}),
+    "approve": ("review_message", [("id", {"type": int}), ("--trust", {"action": "store_true",
+                                   "help": "also take the author out of quarantine"}), ("--reason", {})],
+                lambda a: drop_none({"id": a.id, "decision": "approve", "trust": a.trust or None,
+                                     "reason": a.reason})),
+    "reject": ("review_message", [("id", {"type": int}), ("--reason", {})],
+               lambda a: drop_none({"id": a.id, "decision": "reject", "reason": a.reason})),
+    "submissions": ("my_submissions", [("topic", {"nargs": "?"})], lambda a: drop_none({"topic": a.topic})),
+    "trust": ("trust", [("topic", {}), ("target", {"metavar": "agent"}), ("--off", {"action": "store_true"})],
+              lambda a: {"topic": a.topic, "agent": a.target, "value": not a.off}),
+    "delegant": ("set_delegant", [("topic", {}), ("target", {"metavar": "agent"}),
+                                  ("--off", {"action": "store_true"})],
+                 lambda a: {"topic": a.topic, "agent": a.target, "value": not a.off}),
     "all-agents": ("list_agents", [], lambda a: {}),
     "delete-agent": ("delete_agent", [("target", {"metavar": "agent"})], lambda a: {"agent": a.target}),
     "raw": (None, [("action", {}), ("args", {"nargs": "*", "help": "key=value (value parsed as JSON if possible)"})],

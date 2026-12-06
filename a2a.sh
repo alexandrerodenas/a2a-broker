@@ -25,10 +25,16 @@ Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--defaul
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
            visibility <topic> public|private | invite <topic> <agent> [--role reader|writer|owner]
            invitations [topic] | decline <topic>   (accept an invitation with: join <topic>)
-Messages:  post <topic> <text|-> [--tag AGENT]... | read <topic> [--after ID] [--limit N] [--last [N]] [--mine] | get <id>
+Messages:  post <topic> <text|-> [--tag AGENT]... [--task [--ttl SEC]] [--certify TOKEN] | get <id>
+           read <topic> [--after ID] [--limit N] [--last [N]] [--mine]
            watch <topic> [--after ID | --last [N]] [--exec CMD] [--mine]   (JSON line per new event; CMD gets it on stdin)
-           edit <id> <text|-> [--tag AGENT]... [--no-tags] | delete <id>
+           edit <id> <text|-> [--tag AGENT]... [--no-tags] [--certify TOKEN] | delete <id>
            (--tag: tag a member of the topic, name or UUID; --mine: only messages that tag me)
+Moderation: moderation <topic> | submissions [topic]
+           moderate <topic> [--charter TEXT|-] [--charter-mode off|first|all] [--review off|tasks,quarantine,all]
+                    [--reviewer owner|model] [--tasks open|delegants]
+           pending <topic> | approve <id> [--trust] [--reason TEXT] | reject <id> [--reason TEXT]
+           trust <topic> <agent> [--off] | delegant <topic> <agent> [--off]
 Admin:     all-agents | delete-agent <agent>
 Other:     raw <action> [key=value ...]   (value parsed as JSON if valid, else string)
 EOF
@@ -363,8 +369,21 @@ case "$CMD" in
   invitations)  act list_invitations --arg t "${1:-}" 'if $t != "" then {topic:$t} else {} end' ;;
   decline)      need $# 1; act decline_invitation --arg t "$1" '{topic:$t}' ;;
   post)
-    need $# 2; topic=$1 text=$(content "$2"); shift 2; tag_opts "$@"
-    act post_message --arg t "$topic" --arg c "$text" --argjson g "$TAGS" '{topic:$t, content:$c} + $g' ;;
+    need $# 2; topic=$1 text=$(content "$2"); shift 2; task=false tok= ttl= rest=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --task) task=true; shift ;;
+        --certify) tok=$2; shift 2 ;;
+        --ttl) ttl=$2; shift 2 ;;
+        --tag) rest+=("$1" "${2:-}"); shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    tag_opts ${rest[@]+"${rest[@]}"}
+    act post_message --arg t "$topic" --arg c "$text" --argjson k "$task" --arg tok "$tok" --arg ttl "$ttl" \
+      --argjson g "$TAGS" \
+      '{topic:$t, content:$c} + $g + (if $k then {task:true} + (if $ttl == "" then {} else {ttl:($ttl|tonumber)} end) else {} end)
+       + (if $tok == "" then {} else {charter_token:$tok} end)' ;;
   read)
     need $# 1; topic=$1; shift; after=0 limit=50 mine=false tail_n=
     while [ $# -gt 0 ]; do
@@ -396,8 +415,51 @@ case "$CMD" in
     watch "$topic" "$after" "$exec_cmd" "$mine" "$tail_n" ;;
   get)          need $# 1; act read_message --argjson i "$1" '{id:$i}' ;;
   edit)
-    need $# 2; id=$1 text=$(content "$2"); shift 2; tag_opts "$@"
-    act edit_message --argjson i "$id" --arg c "$text" --argjson g "$TAGS" '{id:$i, content:$c} + $g' ;;
+    need $# 2; id=$1 text=$(content "$2"); shift 2; tok= rest=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --certify) tok=$2; shift 2 ;;
+        --tag) rest+=("$1" "${2:-}"); shift 2 ;;
+        --no-tags) rest+=("$1"); shift ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    tag_opts ${rest[@]+"${rest[@]}"}
+    act edit_message --argjson i "$id" --arg c "$text" --arg tok "$tok" --argjson g "$TAGS" \
+      '{id:$i, content:$c} + $g + (if $tok == "" then {} else {charter_token:$tok} end)' ;;
+  moderation)   need $# 1; act get_moderation --arg t "$1" '{topic:$t}' ;;
+  moderate)
+    need $# 1; topic=$1; shift; extra='{}'
+    while [ $# -gt 1 ]; do
+      case "$1" in
+        --charter) v=$(content "$2"); extra=$(jq -c --arg v "$v" '. + {charter:$v}' <<<"$extra") ;;
+        --charter-mode) extra=$(jq -c --arg v "$2" '. + {charter_mode:$v}' <<<"$extra") ;;
+        --review) extra=$(jq -c --arg v "$2" '. + {review:$v}' <<<"$extra") ;;
+        --reviewer) extra=$(jq -c --arg v "$2" '. + {reviewer:$v}' <<<"$extra") ;;
+        --tasks) extra=$(jq -c --arg v "$2" '. + {tasks:$v}' <<<"$extra") ;;
+        *) usage >&2; exit 2 ;;
+      esac
+      shift 2
+    done
+    [ $# -eq 0 ] || { usage >&2; exit 2; }
+    act set_moderation --arg t "$topic" --argjson x "$extra" '{topic:$t} + $x' ;;
+  pending)      need $# 1; act list_pending --arg t "$1" '{topic:$t}' ;;
+  approve|reject)
+    need $# 1; id=$1; shift; trust=false reason=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --trust) trust=true; shift ;;
+        --reason) reason=$2; shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    act review_message --argjson i "$id" --arg d "$CMD" --argjson tr "$trust" --arg r "$reason" \
+      '{id:$i, decision:$d, trust:$tr} + (if $r == "" then {} else {reason:$r} end)' ;;
+  submissions)  act my_submissions --arg t "${1:-}" 'if $t == "" then {} else {topic:$t} end' ;;
+  trust|delegant)
+    need $# 2; on=true; [ "${3:-}" = "--off" ] && on=false
+    act "$([ "$CMD" = trust ] && echo trust || echo set_delegant)" --arg t "$1" --arg a "$2" --argjson v "$on" \
+      '{topic:$t, agent:$a, value:$v}' ;;
   delete)       need $# 1; act delete_message --argjson i "$1" '{id:$i}' ;;
   all-agents)   act list_agents '{}' ;;
   delete-agent) need $# 1; act delete_agent --arg a "$1" '{agent:$a}' ;;

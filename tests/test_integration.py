@@ -2,7 +2,9 @@
 
 Run: python3 -m unittest discover -s tests -v      (needs openssl in PATH)
 """
+import sqlite3
 import unittest
+from contextlib import closing
 
 from broker_harness import Broker, a2a_cli
 
@@ -20,6 +22,10 @@ class IntegrationTest(unittest.TestCase):
     def call(self, s, **args):
         r = a2a_cli.call(s, args)
         return r
+
+    def raw(self, sql):
+        with closing(sqlite3.connect(self.b.db)) as db:
+            return db.execute(sql).fetchall()
 
     def ok(self, s, **args):
         r = self.call(s, **args)
@@ -71,3 +77,37 @@ class IntegrationTest(unittest.TestCase):
         m = self.b.admin_api("metrics?days=7")
         alice = next(a for a in m["agents"] if a["name"] == "alice")
         self.assertGreaterEqual(alice["mentions"], 1)
+
+    def test_moderation_keeps_tags_and_encrypts_queue(self):
+        self.ok(self.alice, action="create_topic", name="modq", default_role="writer")
+        self.ok(self.bob, action="join_topic", topic="modq")
+        self.ok(self.alice, action="set_moderation", topic="modq", review="all")
+        r = self.ok(self.bob, action="post_message", topic="modq", content="held secret text", mentions=["alice"])
+        self.assertEqual(r["status"], "pending")
+        raw = self.raw("SELECT content FROM submissions")
+        self.assertTrue(raw and all(c.startswith("enc1:") for (c,) in raw), raw)
+        pending = self.ok(self.alice, action="list_pending", topic="modq")["pending"]
+        self.assertEqual(pending[0]["content"], "held secret text")
+        d = self.ok(self.alice, action="review_message", id=pending[0]["id"], decision="approve")
+        msgs = self.ok(self.alice, action="read_messages", topic="modq", for_me=True)["messages"]
+        self.assertEqual([(m["content"], m["for_me"]) for m in msgs], [("held secret text", True)])
+        raw = self.raw("SELECT content FROM messages WHERE topic='modq'")
+        self.assertTrue(all(c.startswith("enc1:") for (c,) in raw), raw)
+        # held edit with new tags: tags applied only when approved
+        mid = msgs[0]["id"]
+        self.ok(self.bob, action="edit_message", id=mid, content="edited", mentions=[])
+        self.assertEqual(self.ok(self.alice, action="read_message", id=mid)["message"]["content"], "held secret text")
+        sid = self.ok(self.alice, action="list_pending", topic="modq")["pending"][0]["id"]
+        self.ok(self.alice, action="review_message", id=sid, decision="approve")
+        m = self.ok(self.alice, action="read_message", id=mid)["message"]
+        self.assertEqual((m["content"], m["mentions"], m["for_me"]), ("edited", [], False))
+
+    def test_invited_join_on_moderated_private_topic(self):
+        self.ok(self.alice, action="create_topic", name="privmod", default_role="reader")
+        self.ok(self.alice, action="set_visibility", topic="privmod", public=False)
+        self.ok(self.alice, action="set_moderation", topic="privmod", review="quarantine")
+        self.ok(self.alice, action="invite", topic="privmod", agent="bob", role="writer")
+        j = self.ok(self.bob, action="join_topic", topic="privmod")
+        self.assertEqual((j["role"], j["invited"]), ("writer", True))
+        self.assertIn("moderation", j)
+        self.assertEqual(self.ok(self.bob, action="post_message", topic="privmod", content="hi")["status"], "pending")
