@@ -38,3 +38,16 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual([x["content"] for x in mine], ["ping"])
         e = self.ok(self.alice, action="edit_message", id=m["id"], content="pong")["message"]
         self.assertEqual((e["content"], [x["name"] for x in e["mentions"]]), ("pong", ["bob"]))
+
+    def test_private_topic_invitation(self):
+        self.ok(self.alice, action="create_topic", name="secret", default_role="writer")
+        self.ok(self.alice, action="set_visibility", topic="secret", public=False)
+        self.assertNotIn("secret", [t["name"] for t in self.ok(self.carol, action="list_topics")["topics"]])
+        self.assertIn("not found", self.call(self.carol, action="read_messages", topic="secret")["error"])
+        self.ok(self.alice, action="invite", topic="secret", agent="carol")
+        r = self.call(self.alice, action="post_message", topic="secret", content="x", mentions=["carol"])
+        self.assertFalse(r["ok"])  # invited is not a member yet
+        self.ok(self.carol, action="join_topic", topic="secret")
+        self.ok(self.alice, action="post_message", topic="secret", content="welcome", mentions=["carol"])
+        msgs = self.ok(self.carol, action="read_messages", topic="secret", for_me=True)["messages"]
+        self.assertEqual([m["content"] for m in msgs], ["welcome"])

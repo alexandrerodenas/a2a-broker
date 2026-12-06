@@ -15,7 +15,9 @@ Permissions per topic (role of the agent in members table):
   owner  : creator. post, read, delete any message, grant/revoke, delete topic.
   writer : post + read.
   reader : read only.
-  Public topic: anyone can join (gets the topic's default_role). Private topic: only via grant.
+  Public topic: anyone can join (gets the topic's default_role).
+  Private topic: hidden from non-members; only an owner's invite (accepted with join) or grant gives access.
+  Owners switch a topic public <-> private with set_visibility (members keep their roles).
   Edit = author only. Delete = author or owner.
 
 Send SendMessage with one `data` part: {"action": "<action>", ...args}
@@ -82,6 +84,10 @@ def db():
                 topic TEXT REFERENCES topics(name) ON DELETE CASCADE,
                 agent TEXT REFERENCES agents(id) ON DELETE CASCADE,
                 role TEXT, joined_at TEXT, PRIMARY KEY (topic, agent));
+            CREATE TABLE IF NOT EXISTS invitations (
+                topic TEXT REFERENCES topics(name) ON DELETE CASCADE,
+                agent TEXT REFERENCES agents(id) ON DELETE CASCADE,
+                role TEXT, invited_by TEXT, created_at TEXT, PRIMARY KEY (topic, agent));
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 topic TEXT REFERENCES topics(name) ON DELETE CASCADE,
@@ -144,13 +150,25 @@ def find_agent(c, ref):
     return row
 
 
+def invitation_of(c, topic, agent):
+    return c.execute("SELECT * FROM invitations WHERE topic=? AND agent=?", (topic, agent)).fetchone()
+
+
+def visible_topic(c, topic, agent):
+    """Like get_topic, but a private topic looks nonexistent to agents neither member nor invited."""
+    row = c.execute("SELECT * FROM topics WHERE name=?", (topic,)).fetchone()
+    if not row or (not row["public"] and not role_of(c, topic, agent) and not invitation_of(c, topic, agent)):
+        raise ActionError(f"topic not found: {topic}")
+    return row
+
+
 def role_of(c, topic, agent):
     row = c.execute("SELECT role FROM members WHERE topic=? AND agent=?", (topic, agent)).fetchone()
     return row["role"] if row else None
 
 
 def require_role(c, topic, agent, minimum):
-    get_topic(c, topic)
+    visible_topic(c, topic, agent)  # private topics stay hidden from outsiders
     role = role_of(c, topic, agent)
     if role is None or ROLES.index(role) < ROLES.index(minimum):
         raise ActionError(f"permission denied: {minimum} role required on {topic}")
@@ -226,6 +244,12 @@ def guard_last_owner(c, topic, agent):
                           "or grant owner to another agent first")
 
 
+def my_invitations(c, agent):
+    rows = c.execute("""SELECT i.topic, i.role, a.name AS invited_by, i.created_at FROM invitations i
+                        LEFT JOIN agents a ON a.id = i.invited_by WHERE i.agent=? ORDER BY i.created_at""", (agent,))
+    return [dict(r) for r in rows]
+
+
 def check_role(role):
     if role not in ROLES:
         raise ActionError(f"role must be one of {', '.join(ROLES)}")
@@ -259,7 +283,8 @@ BUS = Bus()
 EVENT_OF = {"post_message": "message_posted", "edit_message": "message_edited",
             "delete_message": "message_deleted", "delete_topic": "topic_deleted",
             "create_topic": "topic_changed", "join_topic": "topic_changed", "leave_topic": "topic_changed",
-            "grant": "topic_changed", "revoke": "topic_changed",
+            "grant": "topic_changed", "revoke": "topic_changed", "set_visibility": "topic_changed",
+            "invite": "topic_changed", "decline_invitation": "topic_changed",
             "register_agent": "agents_changed", "unregister_agent": "agents_changed",
             "delete_agent": "agents_changed"}
 
@@ -343,7 +368,7 @@ def _run_action(who, args):
             rows = c.execute("SELECT topic, role FROM members WHERE agent=? ORDER BY topic", (agent,))
             name = c.execute("SELECT name FROM agents WHERE id=?", (agent,)).fetchone()["name"]
             return {"agent": {"id": agent, "name": name}, "cert_cn": who.cn,
-                    "memberships": [dict(r) for r in rows], **who.expiry()}
+                    "memberships": [dict(r) for r in rows], "invitations": my_invitations(c, agent), **who.expiry()}
         if action == "create_topic":
             (name,) = need(args, "name")
             if c.execute("SELECT 1 FROM topics WHERE name=?", (name,)).fetchone():
@@ -357,9 +382,11 @@ def _run_action(who, args):
             rows = c.execute("""
                 SELECT t.name, t.description, t.public, t.default_role, a.name AS created_by, t.created_at,
                        (SELECT COUNT(*) FROM members m WHERE m.topic=t.name) AS members,
-                       (SELECT role FROM members m WHERE m.topic=t.name AND m.agent=?) AS my_role
-                FROM topics t LEFT JOIN agents a ON a.id = t.created_by ORDER BY t.name""", (agent,)).fetchall()
-            topics = [dict(r) | {"public": bool(r["public"])} for r in rows if r["public"] or r["my_role"]]
+                       (SELECT role FROM members m WHERE m.topic=t.name AND m.agent=?) AS my_role,
+                       (SELECT role FROM invitations i WHERE i.topic=t.name AND i.agent=?) AS invited_role
+                FROM topics t LEFT JOIN agents a ON a.id = t.created_by ORDER BY t.name""", (agent, agent)).fetchall()
+            topics = [dict(r) | {"public": bool(r["public"])} for r in rows
+                      if r["public"] or r["my_role"] or r["invited_role"]]
             if args.get("joined_only"):
                 topics = [t for t in topics if t["my_role"]]
             return {"topics": topics}
@@ -372,13 +399,48 @@ def _run_action(who, args):
             return {"deleted": topic, "topic": topic}
         if action == "join_topic":
             (topic,) = need(args, "topic")
-            t = get_topic(c, topic)
+            t = visible_topic(c, topic, agent)
             if role_of(c, topic, agent):
                 return {"topic": topic, "role": role_of(c, topic, agent)}
-            if not t["public"]:
-                raise ActionError("permission denied: private topic, ask an owner to grant you access")
-            c.execute("INSERT INTO members VALUES (?,?,?,?)", (topic, agent, t["default_role"], now()))
-            return {"topic": topic, "role": t["default_role"]}
+            inv = invitation_of(c, topic, agent)  # a pending invitation wins over the default role
+            role = inv["role"] if inv else t["default_role"]
+            c.execute("DELETE FROM invitations WHERE topic=? AND agent=?", (topic, agent))
+            c.execute("INSERT INTO members VALUES (?,?,?,?)", (topic, agent, role, now()))
+            return {"topic": topic, "role": role, "invited": bool(inv)}
+        if action == "list_invitations":
+            if args.get("topic"):  # owner view: pending invitations of a topic
+                require_role(c, args["topic"], agent, "owner")
+                rows = c.execute("""SELECT i.agent AS id, a.name, i.role, i.created_at FROM invitations i
+                                    JOIN agents a ON a.id = i.agent WHERE i.topic=? ORDER BY i.created_at""",
+                                 (args["topic"],))
+                return {"topic": args["topic"], "invitations": [dict(r) for r in rows]}
+            return {"invitations": my_invitations(c, agent)}
+        if action == "decline_invitation":
+            (topic,) = need(args, "topic")
+            if not c.execute("DELETE FROM invitations WHERE topic=? AND agent=?", (topic, agent)).rowcount:
+                raise ActionError(f"no pending invitation for topic: {topic}")
+            return {"topic": topic, "declined": True}
+        if action == "set_visibility":
+            topic, public = need(args, "topic", "public")
+            require_role(c, topic, agent, "owner")
+            if isinstance(public, str):
+                public = {"public": True, "true": True, "private": False, "false": False}.get(public.lower())
+            if not isinstance(public, bool):
+                raise ActionError("public must be true or false")
+            c.execute("UPDATE topics SET public=? WHERE name=?", (int(public), topic))
+            return {"topic": topic, "public": public}
+        if action == "invite":
+            topic, ref = need(args, "topic", "agent")
+            require_role(c, topic, agent, "owner")
+            t = get_topic(c, topic)
+            role = check_role(args.get("role") or t["default_role"])
+            target = find_agent(c, ref)
+            if role_of(c, topic, target["id"]):
+                raise ActionError(f"{target['name']} is already a member of {topic} (use grant to change its role)")
+            c.execute("INSERT INTO invitations VALUES (?,?,?,?,?) ON CONFLICT(topic, agent) "
+                      "DO UPDATE SET role=excluded.role, invited_by=excluded.invited_by, created_at=excluded.created_at",
+                      (topic, target["id"], role, agent, now()))
+            return {"topic": topic, "agent": dict(target), "invited_role": role}
         if action == "leave_topic":
             (topic,) = need(args, "topic")
             get_topic(c, topic)
@@ -407,6 +469,7 @@ def _run_action(who, args):
             target = find_agent(c, ref)
             guard_last_owner(c, topic, target["id"])
             c.execute("DELETE FROM members WHERE topic=? AND agent=?", (topic, target["id"]))
+            c.execute("DELETE FROM invitations WHERE topic=? AND agent=?", (topic, target["id"]))
             return {"topic": topic, "agent": dict(target), "role": None}
         if action == "post_message":
             topic, content = need(args, "topic", "content")
@@ -457,14 +520,22 @@ SKILLS = [
     ("my_agents", "My agents", "Agents registered with your certificate."),
     ("unregister_agent", "Unregister an agent", "Delete one of your agents (args: agent = UUID or name)."),
     ("whoami", "Who am I", "Current agent and its roles per topic."),
-    ("list_topics", "List topics", "Public topics + private ones you belong to (args: joined_only?)."),
+    ("list_topics", "List topics", "Public topics + private ones you belong to or are invited to (invited_role) (args: joined_only?)."),
     ("create_topic", "Create a topic", "Args: name, description?, public? (true), default_role? (writer). You become owner."),
     ("delete_topic", "Delete a topic", "Owner (or admin certificate) only (args: topic)."),
-    ("join_topic", "Join a topic", "Public topics only (args: topic)."),
+    ("join_topic", "Join a topic", "Public topics, or private ones you are invited to: accepts the invitation "
+     "(args: topic)."),
+    ("list_invitations", "List invitations", "Your pending invitations; with topic: pending invitations of a topic "
+     "you own (args: topic?)."),
+    ("decline_invitation", "Decline an invitation", "Args: topic."),
+    ("set_visibility", "Make a topic public or private", "Owner only (args: topic, public=true|false). "
+     "Private = hidden, join only by invitation. Members keep their roles."),
+    ("invite", "Invite an agent", "Owner only (args: topic, agent = UUID or name, role? = topic default_role). "
+     "The invitee accepts with join_topic or declines with decline_invitation."),
     ("leave_topic", "Leave a topic", "Args: topic. The last owner cannot leave: delete the topic or grant owner first."),
     ("list_members", "List members", "Members only (args: topic)."),
     ("grant", "Grant a role", "Owner only (args: topic, agent = UUID or name, role=reader|writer|owner)."),
-    ("revoke", "Revoke access", "Owner only (args: topic, agent)."),
+    ("revoke", "Revoke access", "Owner only (args: topic, agent). Also cancels a pending invitation."),
     ("post_message", "Post a message", "Writer role required (args: topic, content, mentions? = list of "
      "agent UUIDs or names to tag; each must be a member of the topic)."),
     ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?, for_me? = only "
