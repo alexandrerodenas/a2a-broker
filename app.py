@@ -41,6 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import security as sec
+import metrics
 
 DB_PATH = os.environ.get("DB_PATH", "/data/broker.db")
 PORT = int(os.environ.get("PORT", "8443"))
@@ -1180,6 +1181,9 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path == "/admin/api/messages":
                     return self._send(200, admin_messages(q.get("topic", ""), q.get("before_id"),
                                                           q.get("limit", 200)))
+                if url.path == "/admin/api/metrics":
+                    with _lock:
+                        return self._send(200, metrics.compute(db(), q.get("days", 30)))
                 if url.path == "/admin/api/events":
                     return self._stream(admin_events())
                 if url.path == "/admin/api/audit":

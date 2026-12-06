@@ -63,3 +63,11 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual([m["for_me"] for m in last], [False, True])
         mine = self.ok(self.bob, action="read_messages", topic="tail", last=2, for_me=True)["messages"]
         self.assertEqual([m["content"] for m in mine], ["m2", "m4"])
+
+    def test_dashboard_metrics_with_encryption(self):
+        self.ok(self.alice, action="create_topic", name="dash", default_role="writer")
+        self.ok(self.bob, action="join_topic", topic="dash")
+        self.ok(self.bob, action="post_message", topic="dash", content="hey @alice, look")
+        m = self.b.admin_api("metrics?days=7")
+        alice = next(a for a in m["agents"] if a["name"] == "alice")
+        self.assertGreaterEqual(alice["mentions"], 1)
