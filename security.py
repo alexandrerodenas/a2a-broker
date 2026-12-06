@@ -155,6 +155,21 @@ class Cipher:
         nonce = secrets.token_bytes(12)
         return PREFIX + base64.b64encode(nonce + self.aead.encrypt(nonce, text.encode(), None)).decode()
 
+    def seal_bytes(self, data):
+        """Same for binary values (file contents): PREFIX bytes + nonce + ciphertext."""
+        if not self.active or not isinstance(data, (bytes, bytearray)) or data.startswith(PREFIX.encode()):
+            return data
+        nonce = secrets.token_bytes(12)
+        return PREFIX.encode() + nonce + self.aead.encrypt(nonce, bytes(data), None)
+
+    def open_bytes(self, data):
+        if not isinstance(data, (bytes, bytearray)) or not data.startswith(PREFIX.encode()):
+            return data
+        if not self.active:
+            raise RuntimeError("encrypted content in the database: set DB_ENCRYPTION_KEY")
+        raw = bytes(data[len(PREFIX):])
+        return self.aead.decrypt(raw[:12], raw[12:], None)
+
     def open(self, value):
         if not isinstance(value, str) or not value.startswith(PREFIX):
             return value
@@ -186,7 +201,7 @@ def row_factory(cursor, row):
 
 
 def init_encryption(c):
-    """Check the key against the database, then encrypt any plaintext message left (first start with a key)."""
+    """Check the key against the database, then encrypt any plaintext message or file left (first start with a key)."""
     c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     row = c.execute("SELECT value FROM meta WHERE key='enc_check'").fetchone()
     if row:
@@ -206,6 +221,10 @@ def init_encryption(c):
                 for r in c.execute(f"SELECT rowid, {col} FROM {table} WHERE {col} NOT LIKE 'enc1:%' "
                                    f"AND {col} IS NOT NULL").fetchall():
                     c.execute(f"UPDATE {table} SET {col}=? WHERE rowid=?", (CIPHER.seal(r[1]), r[0]))
+        if "files" in tables:  # attached files (BLOB `data`)
+            for r in c.execute("SELECT rowid, data FROM files WHERE data IS NOT NULL").fetchall():
+                if not bytes(r[1]).startswith(PREFIX.encode()):
+                    c.execute("UPDATE files SET data=? WHERE rowid=?", (CIPHER.seal_bytes(bytes(r[1])), r[0]))
     c.commit()
 
 

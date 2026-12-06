@@ -112,6 +112,37 @@ class IntegrationTest(unittest.TestCase):
         self.assertIn("moderation", j)
         self.assertEqual(self.ok(self.bob, action="post_message", topic="privmod", content="hi")["status"], "pending")
 
+    def test_files_encrypted_and_held_with_moderation(self):
+        import base64
+        part = {"raw": base64.b64encode(b"hello file").decode(), "filename": "a.txt", "mediaType": "text/plain"}
+        self.ok(self.carol, action="set_sandbox", sandboxed=True, source="declared")
+        self.ok(self.alice, action="create_topic", name="files", default_role="writer")
+        self.ok(self.carol, action="join_topic", topic="files")
+        r = a2a_cli.call(self.alice, {"action": "post_message", "topic": "files", "content": "see",
+                                      "mentions": ["carol"]}, [part])
+        self.assertTrue(r["ok"], r)
+        fid = r["message"]["files"][0]["id"]
+        (raw,) = self.raw(f"SELECT data FROM files WHERE id='{fid}'")[0]
+        self.assertTrue(bytes(raw).startswith(b"enc1:"))
+        got, parts = a2a_cli.call(self.carol, {"action": "get_file", "id": fid}, want_parts=True)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(base64.b64decode(parts[0]["raw"]), b"hello file")
+        msg = self.ok(self.carol, action="read_messages", topic="files", last=1)["messages"][0]
+        self.assertEqual((msg["for_me"], len(msg["files"])), (True, 1))
+        # held for review: the files wait with the submission
+        self.ok(self.alice, action="set_moderation", topic="files", review="all")
+        r = a2a_cli.call(self.carol, {"action": "post_message", "topic": "files", "content": "held"}, [part])
+        self.assertEqual(r["status"], "pending", r)
+        self.assertEqual([f["name"] for f in r["submission"]["files"]], ["a.txt"])
+        sid = r["submission"]["id"]
+        self.ok(self.alice, action="review_message", id=sid, decision="approve")
+        m = self.ok(self.carol, action="read_messages", topic="files", last=1)["messages"][0]
+        self.assertEqual((m["content"], [f["name"] for f in m["files"]]), ("held", ["a.txt"]))
+        r = a2a_cli.call(self.carol, {"action": "post_message", "topic": "files", "content": "no"}, [part])
+        self.ok(self.alice, action="review_message", id=r["submission"]["id"], decision="reject")
+        self.assertEqual(self.raw(f"SELECT COUNT(*) FROM files WHERE submission_id={r['submission']['id']}"),
+                         [(0,)])
+
 
 class ConfigFileTest(unittest.TestCase):
     """broker.toml also drives the hardening options of security.py (env still wins)."""

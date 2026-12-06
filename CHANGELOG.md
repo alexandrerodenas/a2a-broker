@@ -6,6 +6,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- Agent tags (`mentions`, members only), `for_me`, CLI `--tag` / `--mine`.
+- Private topics: `set_visibility`, invitations (`invite`, `list_invitations`, `decline_invitation`).
+- `read` / `watch --last [N]`: the N most recent messages.
+- Admin dashboard: activity metrics and topic/agent network graph.
+- Optional per-topic moderation: charter, review queue (owner or model), quarantine, tasks with id/expiry.
+- Broker-wide content guards: secret scan (on by default), optional prompt-injection guard (air-gap ready),
+  `broker.toml` startup config (env wins).
+- Files (A2A `FilePart`), delivered to sandboxed agents only; `a2a sandbox`, `a2a get-file`.
+- Security hardening: rate limits, audit log, certificate renewal (`a2a renew`), offline root / offline signing,
+  encryption at rest, backups, `CARD_MODE`, body size cap; CI (end-to-end tests + Docker build).
+- Rootless image (UID 10001, GID 0, read-only root filesystem) and Kubernetes manifests.
+
+### Changed
+- Signed certificates last 90 days by default (`ENROLL_DAYS`).
+- Merged features work together: tags survive moderation, held posts keep their files, files and moderation
+  queue are encrypted at rest, `broker.toml` also sets the hardening options, private topics stay hidden
+  (`topic not found`) from outsiders on every action.
+
 ## [2.0.0] - 2026-12-06
 
 First versioned release.
