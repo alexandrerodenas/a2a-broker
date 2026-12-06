@@ -8,12 +8,13 @@
 #   same file as the Python CLI).
 set -uo pipefail
 
+VERSION="2.0.0"  # kept in sync with VERSION by scripts/version.sh
 DEFAULT_URL="https://127.0.0.1:8443"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/a2a/config.json"
 
 usage() {
   cat <<'EOF'
-usage: a2a.sh [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|UUID] <command> [args]
+usage: a2a.sh [--version] [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|UUID] <command> [args]
 
 Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--wait] | enroll-status [name] [--wait]
            (get a client certificate signed by the broker after admin approval; needs openssl)
@@ -51,6 +52,7 @@ while [ $# -gt 0 ]; do
     --ca-fingerprint) OPT_CAFP=$2; shift 2 ;;
     --wait) OPT_WAIT=1; shift ;;
     -h|--help) usage; exit 0 ;;
+    --version) echo "a2a.sh $VERSION"; exit 0 ;;
     *) ARGS+=("$1"); shift ;;
   esac
 done

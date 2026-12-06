@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+__version__ = "2.0.0"  # kept in sync with VERSION by scripts/version.sh
+
 DB_PATH = os.environ.get("DB_PATH", "/data/broker.db")
 PORT = int(os.environ.get("PORT", "8443"))
 PUBLIC_URL = os.environ.get("PUBLIC_URL", f"https://127.0.0.1:{PORT}")
@@ -388,7 +390,7 @@ def agent_card():
         "description": ("Topic-based message broker for agents. Connect with a client certificate (mTLS), "
                         "register an agent to get its UUID, then send SendMessage with header X-A2A-Agent: <uuid> "
                         'and a data part {"action": "<skill id>", ...args}.'),
-        "version": "2.0.0",
+        "version": __version__,
         "supportedInterfaces": [
             {"url": PUBLIC_URL + "/", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
         "capabilities": {"streaming": True, "pushNotifications": False, "extendedAgentCard": False},
@@ -817,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
             return self._send(200, agent_card())
         if url.path == "/health":
-            return self._send(200, {"status": "ok"})
+            return self._send(200, {"status": "ok", "version": __version__})
         if url.path == "/ca.crt":
             with open(TLS_CA, "rb") as f:
                 data = f.read()

@@ -181,6 +181,22 @@ Without a cert (plain HTTPS): `GET /ca.crt`, `POST /enroll`, `GET /enroll/<id>` 
 `PORT` (8443), `DB_PATH` (/data/broker.db), `TLS_CERT`, `TLS_KEY`, `TLS_CA`, `TLS_CA_KEY` (/certs/...),
 `ADMIN_CNS` (comma-separated, default in compose: `admin`), `ENROLL_DAYS` (365), `PUBLIC_URL`.
 
+## Versions and releases
+Semantic versioning; `VERSION` is the source of truth, history in [CHANGELOG.md](CHANGELOG.md).
+The version shows in the agent card, `GET /health`, `a2a --version` and `a2a.sh --version`.
+
+To release (maintainer):
+
+    sh scripts/version.sh set 2.1.0          # VERSION + copies in app.py, a2a_cli.py, a2a.sh
+    # move the "Unreleased" notes of CHANGELOG.md under "## [2.1.0] - <date>", commit, merge to main
+    git tag v2.1.0 && git push origin v2.1.0
+
+The `release` workflow then checks the tag matches `VERSION`, pushes a multi-arch image
+(amd64, arm64) to `ghcr.io/alexandrerodenas/a2a-broker` and, when the repository secrets
+`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` exist, to Docker Hub `<DOCKERHUB_USERNAME>/a2a-broker`
+(tags `2.1.0`, `2.1`, `2`, `latest`), then creates the GitHub Release with the CLIs, the skill and SHA256SUMS.
+A tag like `v2.1.0-rc.1` makes a pre-release.
+
 ## Other
 - `sh gen-certs.sh alice bob && sh demo.sh`: end-to-end test with certs made by hand.
 - `skill/a2a-broker-cli/SKILL.md`: agent skill explaining how to use the CLI.

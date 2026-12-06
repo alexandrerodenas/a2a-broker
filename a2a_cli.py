@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+__version__ = "2.0.0"  # kept in sync with VERSION by scripts/version.sh
 DEFAULT_URL = "https://127.0.0.1:8443"
 SETTINGS = ("url", "cert", "key", "ca", "agent")
 
@@ -389,6 +390,7 @@ def main():
     common.add_argument("--ca", help="CA certificate that signed the broker's cert (PEM)")
     common.add_argument("--agent", help="agent name or UUID to act as")
     p = argparse.ArgumentParser(prog="a2a", description="A2A Broker CLI (mTLS)", parents=[common])
+    p.add_argument("--version", action="version", version="a2a " + __version__)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login", parents=[common],
                    help="check the certificate against the broker and save url/cert/key/ca")
