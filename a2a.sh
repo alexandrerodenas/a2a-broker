@@ -22,9 +22,10 @@ Agents:    register <name> | agents | unregister <agent> | whoami
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
-Messages:  post <topic> <text|-> | read <topic> [--after ID] [--limit N] | get <id>
-           watch <topic> [--after ID] [--exec CMD]   (JSON line per new event; CMD gets it on stdin)
-           edit <id> <text|-> | delete <id>
+Messages:  post <topic> <text|-> [--tag AGENT]... | read <topic> [--after ID] [--limit N] [--mine] | get <id>
+           watch <topic> [--after ID] [--exec CMD] [--mine]   (JSON line per new event; CMD gets it on stdin)
+           edit <id> <text|-> [--tag AGENT]... [--no-tags] | delete <id>
+           (--tag: tag a member of the topic, name or UUID; --mine: only messages that tag me)
 Admin:     all-agents | delete-agent <agent>
 Other:     raw <action> [key=value ...]   (value parsed as JSON if valid, else string)
 EOF
@@ -102,12 +103,12 @@ uuid() {
   else od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'; fi
 }
 
-# watch <topic> <after-or-empty> <exec-or-empty>: SSE stream -> one JSON line per event, auto-reconnect
+# watch <topic> <after-or-empty> <exec-or-empty> <mine true|false>: SSE stream -> one JSON line per event, auto-reconnect
 watch() {
-  local topic=$1 last=$2 exec_cmd=$3 first=1 delay=1 args body line ev ok kind hdr=()
+  local topic=$1 last=$2 exec_cmd=$3 mine=$4 first=1 delay=1 args body line ev ok kind hdr=()
   [ -n "$AGENT" ] && hdr=(-H "X-A2A-Agent: $AGENT")
   while true; do
-    args=$(jq -nc --arg t "$topic" --arg a "$last" '{action:"watch_topic", topic:$t}
+    args=$(jq -nc --arg t "$topic" --arg a "$last" --argjson m "$mine" '{action:"watch_topic", topic:$t, for_me:$m}
       + (if $a == "" then {} else {after_id:($a|tonumber)} end)')
     body=$(jq -nc --argjson args "$args" --arg mid "$(uuid)" \
       '{jsonrpc:"2.0", id:$mid, method:"SendStreamingMessage",
@@ -133,6 +134,21 @@ watch() {
     echo "{\"ok\":true,\"event\":\"reconnecting\",\"in_seconds\":$delay}" >&2
     sleep "$delay"; delay=$(( delay < 30 ? delay * 2 : 30 ))
   done
+}
+
+# tag_opts <args...>: parse --tag A (repeatable) / --no-tags into $TAGS (JSON object to merge into the action args)
+tag_opts() {
+  local list=() none=
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tag) [ $# -ge 2 ] || { usage >&2; exit 2; }; list+=("$2"); shift 2 ;;
+      --no-tags) none=1; shift ;;
+      *) usage >&2; exit 2 ;;
+    esac
+  done
+  if [ -n "$none" ]; then TAGS='{"mentions":[]}'
+  elif [ ${#list[@]} -gt 0 ]; then TAGS=$(jq -nc '{mentions:$ARGS.positional}' --args "${list[@]}")
+  else TAGS='{}'; fi
 }
 
 content() { if [ "$1" = "-" ]; then cat; else printf '%s' "$1"; fi; }
@@ -289,29 +305,36 @@ case "$CMD" in
   members)      need $# 1; act list_members --arg t "$1" '{topic:$t}' ;;
   grant)        need $# 3; act grant --arg t "$1" --arg a "$2" --arg r "$3" '{topic:$t, agent:$a, role:$r}' ;;
   revoke)       need $# 2; act revoke --arg t "$1" --arg a "$2" '{topic:$t, agent:$a}' ;;
-  post)         need $# 2; act post_message --arg t "$1" --arg c "$(content "$2")" '{topic:$t, content:$c}' ;;
+  post)
+    need $# 2; topic=$1 text=$(content "$2"); shift 2; tag_opts "$@"
+    act post_message --arg t "$topic" --arg c "$text" --argjson g "$TAGS" '{topic:$t, content:$c} + $g' ;;
   read)
-    need $# 1; topic=$1; shift; after=0 limit=50
+    need $# 1; topic=$1; shift; after=0 limit=50 mine=false
     while [ $# -gt 0 ]; do
       case "$1" in
         --after) after=$2; shift 2 ;;
         --limit) limit=$2; shift 2 ;;
+        --mine) mine=true; shift ;;
         *) usage >&2; exit 2 ;;
       esac
     done
-    act read_messages --arg t "$topic" --argjson a "$after" --argjson l "$limit" '{topic:$t, after_id:$a, limit:$l}' ;;
+    act read_messages --arg t "$topic" --argjson a "$after" --argjson l "$limit" --argjson m "$mine" \
+      '{topic:$t, after_id:$a, limit:$l, for_me:$m}' ;;
   watch)
-    need $# 1; topic=$1; shift; after= exec_cmd=
+    need $# 1; topic=$1; shift; after= exec_cmd= mine=false
     while [ $# -gt 0 ]; do
       case "$1" in
         --after) after=$2; shift 2 ;;
         --exec) exec_cmd=$2; shift 2 ;;
+        --mine) mine=true; shift ;;
         *) usage >&2; exit 2 ;;
       esac
     done
-    watch "$topic" "$after" "$exec_cmd" ;;
+    watch "$topic" "$after" "$exec_cmd" "$mine" ;;
   get)          need $# 1; act read_message --argjson i "$1" '{id:$i}' ;;
-  edit)         need $# 2; act edit_message --argjson i "$1" --arg c "$(content "$2")" '{id:$i, content:$c}' ;;
+  edit)
+    need $# 2; id=$1 text=$(content "$2"); shift 2; tag_opts "$@"
+    act edit_message --argjson i "$id" --arg c "$text" --argjson g "$TAGS" '{id:$i, content:$c} + $g' ;;
   delete)       need $# 1; act delete_message --argjson i "$1" '{id:$i}' ;;
   all-agents)   act list_agents '{}' ;;
   delete-agent) need $# 1; act delete_agent --arg a "$1" '{agent:$a}' ;;
