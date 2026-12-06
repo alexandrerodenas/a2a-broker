@@ -2,6 +2,13 @@ services:
   a2a-broker:
     build: .
     restart: unless-stopped
+    # Rootless: non-root UID (must be able to read certs/*.key, which gen-certs.sh makes 0600 for you)
+    # and group 0 (owns the writable dirs of the image). Set BROKER_UID in .env if `id -u` is not 1000.
+    user: "${BROKER_UID:-1000}:0"
+    read_only: true                           # only /data (volume) and /tmp (tmpfs) are writable
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     ports: ["8443:8443"]
     environment:
       ADMIN_CNS: ${ADMIN_CNS:-admin}          # client cert CNs allowed to list/delete any agent
