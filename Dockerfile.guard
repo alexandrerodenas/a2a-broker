@@ -11,7 +11,10 @@ RUN pip install --no-cache-dir -r requirements-guard.txt
 COPY app.py guards.py a2a_cli.py admin.html ./
 # pre-baked model (empty unless you fetched one into ./models before building)
 COPY models/ /models/
-RUN ln -s /app/a2a_cli.py /usr/local/bin/a2a && chmod +x a2a_cli.py
+RUN ln -s /app/a2a_cli.py /usr/local/bin/a2a && chmod +x a2a_cli.py \
+ && mkdir -p /data /models && chgrp -R 0 /data /models && chmod -R g=u /data /models
+# non-root (k8s without admin rights): group 0 can write /data and /models (first-start model download)
+USER 10001:0
 ENV DB_PATH=/data/broker.db PORT=8443 \
     TLS_CERT=/certs/server.crt TLS_KEY=/certs/server.key TLS_CA=/certs/ca.crt TLS_CA_KEY=/certs/ca.key \
     INJECTION_GUARD_MODEL_DIR=/models/prompt-guard
