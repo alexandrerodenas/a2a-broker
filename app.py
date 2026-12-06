@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+import security as sec
+
 DB_PATH = os.environ.get("DB_PATH", "/data/broker.db")
 PORT = int(os.environ.get("PORT", "8443"))
 PUBLIC_URL = os.environ.get("PUBLIC_URL", f"https://127.0.0.1:{PORT}")
@@ -45,7 +47,11 @@ TLS_CERT = os.environ.get("TLS_CERT", "/certs/server.crt")
 TLS_KEY = os.environ.get("TLS_KEY", "/certs/server.key")
 TLS_CA = os.environ.get("TLS_CA", "/certs/ca.crt")
 TLS_CA_KEY = os.environ.get("TLS_CA_KEY", "/certs/ca.key")  # needed only to sign enrollment requests
-ENROLL_DAYS = int(os.environ.get("ENROLL_DAYS", "365"))
+ENROLL_DAYS = int(os.environ.get("ENROLL_DAYS", "90"))  # renew with `a2a renew` before expiry
+RENEW_AUTO = os.environ.get("RENEW_AUTO", "1") != "0"  # sign renewals at once (else: admin approves them)
+CARD_MODE = os.environ.get("CARD_MODE", "full")  # full | minimal | private (card only with a client cert)
+MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", str(1024 * 1024)))
+LIMITER = sec.RateLimiter()
 MAX_PENDING_ENROLLMENTS = 50
 ADMIN_CNS = {cn.strip() for cn in os.environ.get("ADMIN_CNS", "").split(",") if cn.strip()}
 ROLES = ("reader", "writer", "owner")
@@ -64,7 +70,7 @@ def db():
     if _db is None:
         os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
         _db = sqlite3.connect(DB_PATH, check_same_thread=False)
-        _db.row_factory = sqlite3.Row
+        _db.row_factory = sec.row_factory  # sqlite3.Row lookalike that decrypts message contents
         _db.executescript("""
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS agents (
@@ -85,15 +91,27 @@ def db():
                 cert TEXT, note TEXT, requester TEXT, created_at TEXT, decided_at TEXT);
             CREATE TABLE IF NOT EXISTS revoked_certs (fp TEXT PRIMARY KEY, name TEXT, revoked_at TEXT);
         """)
+        _db.execute(sec.AUDIT_SCHEMA)
+        cols = {r[1] for r in _db.execute("PRAGMA table_info(enrollments)")}
+        if "renew_of" not in cols:  # fingerprint of the certificate a renewal replaces
+            _db.execute("ALTER TABLE enrollments ADD COLUMN renew_of TEXT")
+        sec.init_encryption(_db)
     return _db
 
 
 class Principal:
     """The authenticated client certificate, plus the agent it acts as (if any)."""
 
-    def __init__(self, fp, cn, agent=None):
+    def __init__(self, fp, cn, agent=None, not_after=None, ip=None):
         self.fp, self.cn, self.agent = fp, cn, agent
         self.admin = cn in ADMIN_CNS
+        self.not_after, self.ip = not_after, ip  # cert expiry (epoch seconds), client IP for the audit log
+
+    def expiry(self):
+        if not self.not_after:
+            return {}
+        return {"cert_expires_at": datetime.fromtimestamp(self.not_after, timezone.utc).isoformat(),
+                "cert_days_left": int((self.not_after - time.time()) // 86400)}
 
 
 class ActionError(Exception):
@@ -206,9 +224,25 @@ def publish_result(action, result):
     BUS.publish(event)
 
 
+def audit(actor, action, target=None, detail=None, ip=None, agent=None):
+    """Append to the audit log (who did what, when, from where). Call outside _lock."""
+    fp = getattr(actor, "fp", None)
+    name = getattr(actor, "cn", None) or (actor if isinstance(actor, str) else None)
+    c = db()
+    with _lock, c:
+        c.execute("INSERT INTO audit (at, actor, actor_fp, agent, action, target, detail, ip) VALUES (?,?,?,?,?,?,?,?)",
+                  (now(), name, fp, agent or getattr(actor, "agent", None), action, target,
+                   detail if isinstance(detail, str) or detail is None else sec.audit_detail(detail),
+                   ip or getattr(actor, "ip", None)))
+    BUS.publish({"event": "audit_logged"})
+
+
 def run_action(who, args):
     result = _run_action(who, args)
-    publish_result(args.get("action"), result)
+    action = args.get("action")
+    publish_result(action, result)
+    if sec.audited(action):
+        audit(who, action, sec.audit_target(args), sec.audit_detail(args))
     return result
 
 
@@ -228,7 +262,7 @@ def _run_action(who, args):
             return {"agent": {"id": aid, "name": name}}
         if action == "my_agents":
             rows = c.execute("SELECT id, name, created_at FROM agents WHERE cert_fp=? ORDER BY name", (who.fp,))
-            return {"cert_cn": who.cn, "admin": who.admin, "agents": [dict(r) for r in rows]}
+            return {"cert_cn": who.cn, "admin": who.admin, "agents": [dict(r) for r in rows], **who.expiry()}
         if action == "unregister_agent":
             (ref,) = need(args, "agent")
             a = find_agent(c, ref)
@@ -255,7 +289,7 @@ def _run_action(who, args):
             rows = c.execute("SELECT topic, role FROM members WHERE agent=? ORDER BY topic", (agent,))
             name = c.execute("SELECT name FROM agents WHERE id=?", (agent,)).fetchone()["name"]
             return {"agent": {"id": agent, "name": name}, "cert_cn": who.cn,
-                    "memberships": [dict(r) for r in rows]}
+                    "memberships": [dict(r) for r in rows], **who.expiry()}
         if action == "create_topic":
             (name,) = need(args, "name")
             if c.execute("SELECT 1 FROM topics WHERE name=?", (name,)).fetchone():
@@ -324,7 +358,7 @@ def _run_action(who, args):
             topic, content = need(args, "topic", "content")
             require_role(c, topic, agent, "writer")
             cur = c.execute("INSERT INTO messages (topic, author, content, created_at) VALUES (?,?,?,?)",
-                            (topic, agent, content, now()))
+                            (topic, agent, sec.CIPHER.seal(content), now()))
             return {"message": get_msg(c, cur.lastrowid)}
         if action == "read_messages":
             (topic,) = need(args, "topic")
@@ -345,7 +379,7 @@ def _run_action(who, args):
             if msg["author"] != agent:
                 raise ActionError("permission denied: only the author can edit")
             require_role(c, msg["topic"], agent, "writer")
-            c.execute("UPDATE messages SET content=?, edited_at=? WHERE id=?", (content, now(), mid))
+            c.execute("UPDATE messages SET content=?, edited_at=? WHERE id=?", (sec.CIPHER.seal(content), now(), mid))
             return {"message": get_msg(c, mid)}
         if action == "delete_message":
             (mid,) = need(args, "id")
@@ -383,7 +417,8 @@ SKILLS = [
 
 
 def agent_card():
-    return {
+    """CARD_MODE=minimal hides the skills and description (only how to connect); private needs a client cert."""
+    card = {
         "name": "A2A Broker",
         "description": ("Topic-based message broker for agents. Connect with a client certificate (mTLS), "
                         "register an agent to get its UUID, then send SendMessage with header X-A2A-Agent: <uuid> "
@@ -399,6 +434,10 @@ def agent_card():
         "defaultOutputModes": ["application/json"],
         "skills": [{"id": i, "name": n, "description": d, "tags": ["broker"]} for i, n, d in SKILLS],
     }
+    if CARD_MODE == "minimal":
+        card |= {"name": "A2A endpoint", "description": "Client certificate required.", "skills": []}
+        card.pop("version")
+    return card
 
 
 def extract_args(message):
@@ -442,6 +481,8 @@ def prepare(who, params, header_agent):
     meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
     if args.get("action") not in CERT_ACTIONS:
         select_agent(who, header_agent or meta.get("agentId"))
+    if args.get("action") in ("post_message", "edit_message"):
+        LIMITER.hit("post", who.fp)
     return message, args
 
 
@@ -452,7 +493,7 @@ def send_message(who, params, header_agent):
         if args.get("action") == "watch_topic":
             raise ActionError("watch_topic needs SendStreamingMessage (SSE)")
         payload = {"ok": True, **run_action(who, args)}
-    except ActionError as e:
+    except (ActionError, sec.RateLimited) as e:
         payload = {"ok": False, "error": str(e)}
     except (ValueError, TypeError) as e:
         payload = {"ok": False, "error": f"bad argument: {e}"}
@@ -513,13 +554,14 @@ def stream_message(who, params, header_agent):
     try:
         message, args = prepare(who, params, header_agent)
         if args.get("action") == "watch_topic":
-            gen = watch_topic(who, args)
-            first = next(gen)  # surfaces permission errors before streaming
-            yield first
-            yield from gen
+            with LIMITER.stream("watch", who.fp):  # cap on concurrent watches per certificate
+                gen = watch_topic(who, args)
+                first = next(gen)  # surfaces permission errors before streaming
+                yield first
+                yield from gen
         else:
             yield {"ok": True, **run_action(who, args)}
-    except ActionError as e:
+    except (ActionError, sec.RateLimited) as e:
         yield {"ok": False, "error": str(e)}
     except (ValueError, TypeError) as e:
         yield {"ok": False, "error": f"bad argument: {e}"}
@@ -566,11 +608,13 @@ def request_code(csr_pem):
 
 
 def ca_fingerprint():
+    """Fingerprint of the root CA (last certificate of TLS_CA when it bundles an intermediate CA)."""
     with open(TLS_CA, encoding="utf-8") as f:
-        pem = f.read()
-    der = ssl.PEM_cert_to_DER_cert(pem)
-    h = hashlib.sha256(der).hexdigest().upper()
-    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+        return sec.root_fingerprint(f.read())
+
+
+def ca_key_online():
+    return os.path.exists(TLS_CA_KEY)
 
 
 def enroll_request(body, requester):
@@ -579,12 +623,7 @@ def enroll_request(body, requester):
         raise ActionError("name must be 1-64 chars: letters, digits, _ . - (starting with a letter or digit)")
     if name in ADMIN_CNS:
         raise ActionError("this name is reserved")
-    if not csr.startswith("-----BEGIN CERTIFICATE REQUEST-----") or len(csr) > 10000:
-        raise ActionError("csr must be a PEM certificate request")
-    openssl("req", "-noout", "-verify", data=csr)  # proves possession of the private key
-    subject = openssl("req", "-noout", "-subject", "-nameopt", "RFC2253", data=csr).strip()
-    if subject.removeprefix("subject=").strip() != f"CN={name}":
-        raise ActionError(f"csr subject must be exactly CN={name} (got {subject})")
+    check_csr(csr, name)
     c = db()
     with _lock, c:
         if c.execute("SELECT COUNT(*) FROM enrollments WHERE status='pending'").fetchone()[0] >= MAX_PENDING_ENROLLMENTS:
@@ -594,12 +633,48 @@ def enroll_request(body, requester):
                               "or ask the admin to revoke the old request")
         rid, secret = str(uuid.uuid4()), secrets.token_urlsafe(24)
         code = request_code(csr)
-        c.execute("INSERT INTO enrollments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                  (rid, name, csr, code, hashlib.sha256(secret.encode()).hexdigest(), "pending",
-                   None, None, requester, now(), None))
+        insert_enrollment(c, rid, name, csr, code, secret, requester)
     BUS.publish({"event": "enrollments_changed"})
+    audit(name, "enroll_request", rid, {"name": name, "code": code}, ip=requester)
     return {"ok": True, "request_id": rid, "secret": secret, "code": code, "status": "pending",
             "ca_fingerprint": ca_fingerprint()}
+
+
+def insert_enrollment(c, rid, name, csr, code, secret, requester, renew_of=None):
+    c.execute("""INSERT INTO enrollments (id, name, csr, code, secret_hash, status, cert, note, requester,
+                 created_at, decided_at, renew_of) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (rid, name, csr, code, hashlib.sha256(secret.encode()).hexdigest(), "pending",
+               None, None, requester, now(), None, renew_of))
+
+
+def check_csr(csr, name):
+    if not isinstance(csr, str) or not csr.strip().startswith("-----BEGIN CERTIFICATE REQUEST-----") \
+            or len(csr) > 10000:
+        raise ActionError("csr must be a PEM certificate request")
+    openssl("req", "-noout", "-verify", data=csr)  # proves possession of the private key
+    subject = openssl("req", "-noout", "-subject", "-nameopt", "RFC2253", data=csr).strip()
+    if subject.removeprefix("subject=").strip() != f"CN={name}":
+        raise ActionError(f"csr subject must be exactly CN={name} (got {subject})")
+
+
+def renew_request(who, body):
+    """A valid certificate asks for a new one with the same CN (new key). Its agents move to the new cert and
+    the old one is revoked when the new one is issued: at once if RENEW_AUTO and the CA key is online,
+    otherwise after an admin approves (poll /enroll/<id> like an enrollment)."""
+    csr = (body.get("csr") or "").strip()
+    check_csr(csr, who.cn)
+    c = db()
+    with _lock, c:
+        if c.execute("SELECT 1 FROM enrollments WHERE renew_of=? AND status='pending'", (who.fp,)).fetchone():
+            raise ActionError("a renewal of this certificate is already pending")
+        rid, secret = str(uuid.uuid4()), secrets.token_urlsafe(24)
+        insert_enrollment(c, rid, who.cn, csr, request_code(csr), secret, who.ip, renew_of=who.fp)
+    audit(who, "renew_request", rid, {"name": who.cn})
+    if RENEW_AUTO and ca_key_online():
+        decide_enrollment(rid, True, "automatic renewal", actor=who)
+    else:
+        BUS.publish({"event": "enrollments_changed"})
+    return enroll_status(rid, secret) | {"secret": secret}
 
 
 def enroll_status(rid, secret):
@@ -619,8 +694,9 @@ def enroll_status(rid, secret):
 def sign_csr(csr):
     ext = ("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
            "extendedKeyUsage=clientAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
-    if not os.path.exists(TLS_CA_KEY):
-        raise ActionError(f"CA key not available on the broker ({TLS_CA_KEY}): mount it to sign requests")
+    if not ca_key_online():
+        raise ActionError(f"CA key not on the broker ({TLS_CA_KEY}): sign the CSR offline "
+                          "(sign-csr.sh) and upload the certificate")
     with tempfile.TemporaryDirectory() as d:
         csr_path, ext_path = os.path.join(d, "req.csr"), os.path.join(d, "ext.cnf")
         with open(csr_path, "w") as f:
@@ -632,7 +708,26 @@ def sign_csr(csr):
                        "-days", str(ENROLL_DAYS), "-sha256", "-extfile", ext_path)
 
 
-def decide_enrollment(rid, approve, note=None):
+def check_issued_cert(row, cert):
+    """A certificate signed offline must match the request's key and name and chain to TLS_CA."""
+    if not isinstance(cert, str) or not sec.pem_certs(cert):
+        raise ActionError("cert must be a PEM certificate")
+    cert = sec.pem_certs(cert)[0] + "\n"
+    if openssl("x509", "-noout", "-pubkey", data=cert) != openssl("req", "-noout", "-pubkey", data=row["csr"]):
+        raise ActionError("certificate does not match the request's public key")
+    subject = openssl("x509", "-noout", "-subject", "-nameopt", "RFC2253", data=cert).strip()
+    if subject.removeprefix("subject=").strip() != f"CN={row['name']}":
+        raise ActionError(f"certificate subject must be CN={row['name']}")
+    with tempfile.NamedTemporaryFile("w", suffix=".crt", delete=False) as f:
+        f.write(cert)
+    try:
+        openssl("verify", "-purpose", "sslclient", "-CAfile", TLS_CA, f.name)
+    finally:
+        os.remove(f.name)
+    return cert
+
+
+def decide_enrollment(rid, approve, note=None, cert=None, actor="admin"):
     c = db()
     with _lock:
         row = c.execute("SELECT * FROM enrollments WHERE id=?", (rid,)).fetchone()
@@ -640,15 +735,28 @@ def decide_enrollment(rid, approve, note=None):
         raise ActionError(f"enrollment not found: {rid}")
     if approve and row["status"] != "pending":
         raise ActionError(f"request is {row['status']}, not pending")
-    cert = sign_csr(row["csr"]) if approve else None
+    uploaded = bool(approve and cert)
+    if approve:
+        cert = check_issued_cert(row, cert) if cert else sign_csr(row["csr"])
     status = "approved" if approve else ("revoked" if row["status"] == "approved" else "rejected")
     with _lock, c:
         c.execute("UPDATE enrollments SET status=?, cert=COALESCE(?, cert), note=?, decided_at=? WHERE id=?",
                   (status, cert, note, now(), rid))
         if status == "revoked" and row["cert"]:  # the broker refuses this certificate from now on
-            fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(row["cert"])).hexdigest()
-            c.execute("INSERT OR IGNORE INTO revoked_certs VALUES (?,?,?)", (fp, row["name"], now()))
+            c.execute("INSERT OR IGNORE INTO revoked_certs VALUES (?,?,?)", (sec.cert_fp(row["cert"]), row["name"], now()))
+        if status == "approved" and row["renew_of"]:
+            # renewal: agents follow the new certificate, the old one is refused from now on
+            new_fp = sec.cert_fp(cert)
+            c.execute("UPDATE agents SET cert_fp=? WHERE cert_fp=?", (new_fp, row["renew_of"]))
+            c.execute("INSERT OR IGNORE INTO revoked_certs VALUES (?,?,?)", (row["renew_of"], row["name"], now()))
+            for old in c.execute("SELECT id, cert FROM enrollments WHERE name=? AND status='approved' AND id<>?",
+                                 (row["name"], rid)).fetchall():
+                if old["cert"] and sec.cert_fp(old["cert"]) == row["renew_of"]:
+                    c.execute("UPDATE enrollments SET status='renewed', decided_at=? WHERE id=?", (now(), old["id"]))
     BUS.publish({"event": "enrollments_changed"})
+    action = {"approved": "approve_enrollment", "rejected": "reject_enrollment", "revoked": "revoke_certificate"}
+    audit(actor, action[status], rid, {"name": row["name"], "code": row["code"], "note": note,
+                                       "renewal": bool(row["renew_of"]), "signed_offline": uploaded})
     return {"request_id": rid, "status": status}
 
 
@@ -676,7 +784,33 @@ def admin_state():
             """SELECT id, name, code, status, note, requester, created_at, decided_at FROM enrollments
                ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 200""")]
     return {"agents": agents, "topics": topics, "enrollments": enrollments, "seq": BUS.seq,
-            "ca_fingerprint": ca_fingerprint()}
+            "ca_fingerprint": ca_fingerprint(), "security": security_state()}
+
+
+def security_state():
+    return {"ca_key_online": ca_key_online(), "encryption_at_rest": sec.CIPHER.active,
+            "backups": bool(os.environ.get("BACKUP_DIR")), "rate_limits": LIMITER.enabled,
+            "card_mode": CARD_MODE, "enroll_days": ENROLL_DAYS}
+
+
+def admin_audit(before_id=None, limit=200, q=None):
+    c = db()
+    sql = """SELECT u.*, a.name AS agent_name FROM audit u LEFT JOIN agents a ON a.id = u.agent WHERE u.id < ?"""
+    params = [int(before_id or 2**62)]
+    if q:
+        sql += " AND (u.action LIKE ? OR u.actor LIKE ? OR u.target LIKE ? OR u.detail LIKE ?)"
+        params += [f"%{q}%"] * 4
+    with _lock:
+        rows = c.execute(sql + " ORDER BY u.id DESC LIMIT ?", (*params, min(int(limit), 1000))).fetchall()
+    return {"audit": [dict(r) for r in rows]}
+
+
+def admin_csr(rid):
+    with _lock:
+        row = db().execute("SELECT name, csr, code, status FROM enrollments WHERE id=?", (rid,)).fetchone()
+    if not row:
+        raise ActionError(f"enrollment not found: {rid}")
+    return dict(row)
 
 
 def admin_messages(topic, before_id=None, limit=200):
@@ -690,10 +824,27 @@ def admin_messages(topic, before_id=None, limit=200):
         return {"topic": topic, "messages": [dict(r) for r in rows]}
 
 
-def admin_op(op, body):
+def admin_op(op, body, who=None):
     if op in ("approve_enrollment", "reject_enrollment"):
         # "reject" on an approved request marks it revoked: the name is freed and the broker refuses the cert
-        return {"ok": True, **decide_enrollment(need(body, "id")[0], op == "approve_enrollment", body.get("note"))}
+        return {"ok": True, **decide_enrollment(need(body, "id")[0], op == "approve_enrollment", body.get("note"),
+                                                actor=who or "admin")}
+    if op == "issue_enrollment":  # certificate signed offline (CA key kept off the broker)
+        rid, cert = need(body, "id", "cert")
+        return {"ok": True, **decide_enrollment(rid, True, body.get("note"), cert=cert, actor=who or "admin")}
+    if op == "backup":
+        try:
+            path = sec.backup(db(), _lock)
+        except (ValueError, OSError) as e:
+            raise ActionError(f"backup failed: {e}")
+        audit(who or "admin", "admin.backup", os.path.basename(path))
+        return {"ok": True, "backup": os.path.basename(path)}
+    result = _admin_op(op, body)
+    audit(who or "admin", "admin." + op, sec.audit_target(body), sec.audit_detail(body))
+    return result
+
+
+def _admin_op(op, body):
     c = db()
     event = None
     with _lock, c:
@@ -756,7 +907,7 @@ def load_admin_html():
         return f.read().encode()
 
 
-def principal_of(sock):
+def principal_of(sock, ip=None):
     der = sock.getpeercert(binary_form=True)
     if not der:
         return None
@@ -764,12 +915,13 @@ def principal_of(sock):
     with _lock:
         if db().execute("SELECT 1 FROM revoked_certs WHERE fp=?", (fp,)).fetchone():
             return None
-    cn = ""
-    for rdn in sock.getpeercert().get("subject", ()):
+    cn, info = "", sock.getpeercert()
+    for rdn in info.get("subject", ()):
         for key, value in rdn:
             if key == "commonName":
                 cn = value
-    return Principal(fp, cn)
+    not_after = ssl.cert_time_to_seconds(info["notAfter"]) if info.get("notAfter") else None
+    return Principal(fp, cn, not_after=not_after, ip=ip)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -777,9 +929,11 @@ class Handler(BaseHTTPRequestHandler):
         self.request.do_handshake()  # TLS handshake in the worker thread, not the accept loop
         super().setup()
 
-    def _send(self, code, body):
+    def _send(self, code, body, headers=None):
         data = json.dumps(body).encode()
         self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -812,9 +966,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(403, {"error": "admin certificate required (CN listed in ADMIN_CNS)"})
         return False
 
+    def _limited(self, e, rpc=False):
+        body = rpc_error(None, -32029, str(e)) if rpc else {"ok": False, "error": str(e)}
+        return self._send(429, body, {"Retry-After": str(e.retry_after)})
+
+    def principal(self):
+        return principal_of(self.request, self.client_address[0])
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+            if CARD_MODE == "private" and not self.principal():
+                return self._send(401, {"error": "client certificate required"})
             return self._send(200, agent_card())
         if url.path == "/health":
             return self._send(200, {"status": "ok"})
@@ -828,13 +991,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(data)
         if url.path.startswith("/enroll/"):
             try:
+                LIMITER.hit("enroll_poll", self.client_address[0])
                 return self._send(200, enroll_status(url.path.rsplit("/", 1)[1], self.headers.get("X-Enroll-Secret")))
+            except sec.RateLimited as e:
+                return self._limited(e)
             except ActionError as e:
                 return self._send(404, {"ok": False, "error": str(e)})
-        if not principal_of(self.request):  # everything below needs a client certificate
+        who = self.principal()
+        if not who:  # everything below needs a client certificate
             return self._send(401, {"error": "client certificate required (see /enroll to request one)"})
         if url.path in ("/admin", "/admin/") or url.path.startswith("/admin/api/"):
-            if not self._admin(principal_of(self.request)):
+            if not self._admin(who):
                 return
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             try:
@@ -854,17 +1021,42 @@ class Handler(BaseHTTPRequestHandler):
                                                           q.get("limit", 200)))
                 if url.path == "/admin/api/events":
                     return self._stream(admin_events())
+                if url.path == "/admin/api/audit":
+                    return self._send(200, admin_audit(q.get("before_id"), q.get("limit", 200), q.get("q")))
+                if url.path == "/admin/api/csr":
+                    return self._send(200, admin_csr(q.get("id", "")))
             except ActionError as e:
                 return self._send(400, {"ok": False, "error": str(e)})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
         url = urlsplit(self.path)
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        who = principal_of(self.request)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY:
+            self.close_connection = True
+            msg = f"body too large (max {MAX_BODY} bytes)"
+            return self._send(413, rpc_error(None, -32600, msg) if url.path == "/" else {"ok": False, "error": msg})
+        body = self.rfile.read(length)
+        who = self.principal()
         if url.path == "/enroll":
             try:
+                LIMITER.hit("enroll", self.client_address[0])
                 return self._send(200, enroll_request(json.loads(body or b"{}"), self.client_address[0]))
+            except sec.RateLimited as e:
+                return self._limited(e)
+            except (ActionError, ValueError, AttributeError) as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+        if url.path == "/renew":
+            if not who:
+                return self._send(401, {"ok": False, "error": "renewal needs your current (valid) certificate"})
+            try:
+                LIMITER.hit("renew", who.fp)
+                return self._send(200, renew_request(who, json.loads(body or b"{}")))
+            except sec.RateLimited as e:
+                return self._limited(e)
             except (ActionError, ValueError, AttributeError) as e:
                 return self._send(400, {"ok": False, "error": str(e)})
         if url.path.startswith("/admin/api/"):
@@ -874,13 +1066,17 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("X-Admin-Request") != "1":
                 return self._send(403, {"error": "missing X-Admin-Request header"})
             try:
-                return self._send(200, admin_op(url.path.rsplit("/", 1)[1], json.loads(body or b"{}")))
+                return self._send(200, admin_op(url.path.rsplit("/", 1)[1], json.loads(body or b"{}"), who))
             except (ActionError, ValueError, TypeError) as e:
                 return self._send(400, {"ok": False, "error": str(e)})
         if url.path != "/":
             return self._send(404, {"error": "not found"})
         if not who:
             return self._send(401, rpc_error(None, -32001, "Unauthorized: client certificate required"))
+        try:
+            LIMITER.hit("rpc", who.fp)
+        except sec.RateLimited as e:
+            return self._limited(e, rpc=True)
         try:
             req = json.loads(body or b"null")
         except ValueError:
@@ -923,8 +1119,13 @@ def tls_context():
 
 if __name__ == "__main__":
     db()
+    with _lock, db():
+        sec.prune_audit(db())
+    sec.start_maintenance(db(), _lock, log=lambda m: print(m, flush=True))
     print(f"A2A Broker on https://0.0.0.0:{PORT} (mTLS, db={DB_PATH}, admins={sorted(ADMIN_CNS)})", flush=True)
     print(f"CA fingerprint (SHA-256): {ca_fingerprint()}", flush=True)
-    if not os.path.exists(TLS_CA_KEY):
-        print(f"warning: {TLS_CA_KEY} missing, enrollment requests cannot be approved", flush=True)
+    print("security: " + ", ".join(f"{k}={v}" for k, v in security_state().items()), flush=True)
+    if not ca_key_online():
+        print(f"note: no CA key at {TLS_CA_KEY}: approve requests by uploading certificates signed offline "
+              "(sign-csr.sh)", flush=True)
     TLSServer(("0.0.0.0", PORT), Handler, tls_context()).serve_forever()

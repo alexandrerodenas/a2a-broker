@@ -17,7 +17,7 @@ usage: a2a.sh [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|U
 
 Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--wait] | enroll-status [name] [--wait]
            (get a client certificate signed by the broker after admin approval; needs openssl)
-Session:   login | logout | use <agent> | card
+Session:   login | logout | use <agent> | card | renew [--wait]  (new key + cert before expiry)
 Agents:    register <name> | agents | unregister <agent> | whoami
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
@@ -153,7 +153,9 @@ act() { # act <action> [jq --arg/--argjson pairs...] <jq object template for ext
 
 # ---------------------------------------------------------------- certificate enrollment
 enroll_dir() { echo "$(dirname "$CONFIG")/certs/$1"; }
-fp_of() { openssl x509 -in "$1" -noout -fingerprint -sha256 | sed 's/^.*=//' | tr 'a-f' 'A-F'; }
+# fingerprint of the trust anchor = last certificate of the file (CA bundle: intermediate + root)
+fp_of() { awk '/-----BEGIN CERTIFICATE-----/{b=""} {b=b $0 "\n"} /-----END CERTIFICATE-----/{last=b} END{printf "%s", last}' "$1" \
+  | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//' | tr 'a-f' 'A-F'; }
 norm() { tr -d ': ' <<<"$1" | tr 'a-f' 'A-F'; }
 
 enroll() { # name
@@ -231,12 +233,49 @@ case "$CMD" in
   enroll-status) enroll_status "${1:-}" ;;
 esac
 
+renew() { # new key + cert with the same CN; the broker moves the agents and revokes the old cert
+  local st="$CERT.renewal.json" r who cn
+  [ -n "$KEY" ] || die "renew needs the private key as a separate file (--key)"
+  if [ -f "$st" ]; then
+    while true; do
+      r=$(curl -sS --max-time 30 --cacert "$CA" -H "X-Enroll-Secret: $(jq -r .secret "$st")" \
+            "$URL/enroll/$(jq -r .request_id "$st")" 2>&1) || die "cannot reach $URL: $r"
+      [ "$(jq -r .status <<<"$r")" = "pending" ] && [ -n "$OPT_WAIT" ] || break
+      sleep 5
+    done
+  else
+    who=$(call "" '{"action":"my_agents"}')
+    [ "$(jq -r .ok <<<"$who")" = "true" ] || die "cannot renew: $(jq -r .error <<<"$who")"
+    cn=$(jq -r .cert_cn <<<"$who")
+    (umask 077; openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$cn" -keyout "$CERT.new.key" -out "$CERT.new.csr" 2>/dev/null) \
+      || die "openssl could not create the key"
+    r=$(curl_tls -X POST "$URL/renew" -H "Content-Type: application/json" \
+          --data-binary "$(jq -n --rawfile c "$CERT.new.csr" '{csr:$c}')" 2>&1) || die "cannot reach $URL: $r"
+    rm -f "$CERT.new.csr"
+    [ "$(jq -r .ok <<<"$r")" = "true" ] || { rm -f "$CERT.new.key"; out "$r"; }
+    [ "$(jq -r .status <<<"$r")" = "pending" ] && (umask 077; jq '{request_id, secret}' <<<"$r" > "$st")
+  fi
+  [ "$(jq -r .ok <<<"$r")" = "true" ] || out "$r"
+  case "$(jq -r .status <<<"$r")" in
+    pending) out "$(jq '{ok:true, status, code, next:"the admin approves the renewal, then run: a2a.sh renew --wait"}' <<<"$r")" ;;
+    approved) ;;
+    *) rm -f "$st" "$CERT.new.key"; out "$(jq '{ok:false, status, note, error:("renewal " + .status)}' <<<"$r")" ;;
+  esac
+  rm -f "$st"
+  cp "$CERT" "$CERT.old"; cp "$KEY" "$KEY.old"
+  jq -r .cert <<<"$r" > "$CERT.tmp" && mv "$CERT.tmp" "$CERT" && mv "$CERT.new.key" "$KEY"
+  who=$(call "" '{"action":"my_agents"}')
+  out "$(jq --arg c "$CERT" '{ok, status:"renewed", cert:$c, cert_expires_at, agents:[.agents[].name],
+    note:"the previous certificate is revoked (copies kept as .old)"}' <<<"$who")"
+}
+
 if [ "$CMD" = "logout" ]; then
   rm -f "$CONFIG"; out '{"ok":true,"logged_out":true}'
 fi
 [ -n "$CERT" ] || die "no client certificate: run \`a2a.sh login --url ... --cert ... --key ... --ca ...\` or set A2A_CERT/A2A_KEY/A2A_CA"
 
 case "$CMD" in
+  renew) renew ;;
   login)
     r=$(call "" '{"action":"my_agents"}')
     [ "$(jq -r .ok <<<"$r")" = "true" ] || die "login failed: $(jq -r .error <<<"$r")"

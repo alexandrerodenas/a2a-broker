@@ -65,7 +65,8 @@ def call(s, args):
                                    "parts": [{"data": args, "mediaType": "application/json"}]}}}
     resp = http(s, "/", body)
     if "error" in resp:
-        return {"ok": False, "error": resp["error"]["message"]}
+        err = resp["error"]
+        return {"ok": False, "error": err.get("message") if isinstance(err, dict) else str(err)}
     return resp["result"]["message"]["parts"][0]["data"]
 
 
@@ -140,6 +141,70 @@ def rest(url, path, ctx, body=None, headers=None):
         return {"ok": False, "error": f"cannot reach {url}: {getattr(e, 'reason', e)}"}
 
 
+def root_fp(pem):
+    """SHA-256 of the trust anchor: the last certificate of the PEM (CA bundle = intermediate + root)."""
+    blocks = [b for b in pem.split("-----END CERTIFICATE-----") if "-----BEGIN CERTIFICATE-----" in b]
+    if not blocks:
+        raise SystemExit(json.dumps({"ok": False, "error": "the broker did not return a CA certificate"}))
+    last = blocks[-1][blocks[-1].index("-----BEGIN CERTIFICATE-----"):] + "-----END CERTIFICATE-----\n"
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(last)).hexdigest().upper()
+
+
+def renew(s, wait=False):
+    """New key + certificate with the same name, before the current one expires. Agents follow it."""
+    if not s.get("key"):
+        return {"ok": False, "error": "renew needs the private key as a separate file (--key)"}
+    state_path = s["cert"] + ".renewal.json"
+    new_key, new_csr = s["cert"] + ".new.key", s["cert"] + ".new.csr"
+    if os.path.exists(state_path):  # renewal waiting for the admin
+        with open(state_path, encoding="utf-8") as f:
+            st = json.load(f)
+        ctx = ssl.create_default_context(cafile=s.get("ca") or None)
+        while True:
+            r = rest(s["url"], "/enroll/" + st["request_id"], ctx, headers={"X-Enroll-Secret": st["secret"]})
+            if not r.get("ok") or r.get("status") != "pending" or not wait:
+                break
+            time.sleep(5)
+    else:
+        who = call({**s, "agent": None}, {"action": "my_agents"})
+        if not who.get("ok"):
+            return {"ok": False, "error": f"cannot renew: {who.get('error')}"}
+        make_key_and_csr(who["cert_cn"], new_key, new_csr)
+        with open(new_csr, encoding="utf-8") as f:
+            r = rest(s["url"], "/renew", ssl_context(s), {"csr": f.read()})
+        os.remove(new_csr)
+        if not r.get("ok"):
+            os.remove(new_key)
+            return r
+        if r.get("status") == "pending":
+            fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"request_id": r["request_id"], "secret": r["secret"]}, f)
+            if wait:
+                return renew(s, wait=True)
+    if not r.get("ok"):
+        return r
+    if r["status"] == "pending":
+        return {"ok": True, "status": "pending", "code": r.get("code"),
+                "next": "the admin approves the renewal, then run: a2a renew --wait"}
+    if os.path.exists(state_path):
+        os.remove(state_path)
+    if r["status"] != "approved":
+        if os.path.exists(new_key):
+            os.remove(new_key)
+        return {"ok": False, "status": r["status"], "error": f"renewal {r['status']}", "note": r.get("note")}
+    for path in (s["cert"], s["key"]):  # keep the previous pair, now revoked, for reference
+        shutil.copyfile(path, path + ".old")
+    with open(s["cert"] + ".tmp", "w", encoding="utf-8") as f:
+        f.write(r["cert"])
+    os.replace(s["cert"] + ".tmp", s["cert"])
+    os.replace(new_key, s["key"])
+    who = call({**s, "agent": None}, {"action": "my_agents"})
+    return {"ok": who.get("ok", False), "status": "renewed", "cert": s["cert"], "key": s["key"],
+            "cert_expires_at": who.get("cert_expires_at"), "agents": [a["name"] for a in who.get("agents", [])],
+            "note": "the previous certificate is revoked (copies kept as .old)"}
+
+
 def norm_fp(fp):
     return (fp or "").replace(":", "").replace(" ", "").upper()
 
@@ -201,7 +266,7 @@ def fetch_ca(url, expected_fp, ca_file):
             pem = r.read().decode()
     except (urllib.error.URLError, OSError) as e:
         raise SystemExit(json.dumps({"ok": False, "error": f"cannot reach {url}: {getattr(e, 'reason', e)}"}))
-    fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
+    fp = root_fp(pem)
     if expected_fp:
         if norm_fp(expected_fp) != fp:
             raise SystemExit(json.dumps({"ok": False, "error": "CA fingerprint mismatch: do NOT trust this broker",
@@ -403,6 +468,8 @@ def main():
     sp_ = sub.add_parser("enroll-status", help="check an enrollment; installs the cert and logs in once approved")
     sp_.add_argument("enroll_name", metavar="name", nargs="?")
     sp_.add_argument("--wait", action="store_true", help="poll until the admin decides")
+    rp = sub.add_parser("renew", parents=[common], help="get a new certificate (new key) before this one expires")
+    rp.add_argument("--wait", action="store_true", help="wait if the admin must approve the renewal")
     wp = sub.add_parser("watch", parents=[common], help="stream new messages of a topic as JSON lines")
     wp.add_argument("topic")
     wp.add_argument("--after", type=int, help="also replay messages with id > AFTER")
@@ -441,8 +508,12 @@ def main():
         if not any(s["agent"] in (x["id"], x["name"]) for x in agents):
             s["agent"] = agents[0]["id"] if len(agents) == 1 else None
         path = save_config({k: s[k] for k in SETTINGS})
+        days = result.get("cert_days_left")
         out({"ok": True, "url": s["url"], "cert_cn": result["cert_cn"], "admin": result["admin"],
              "agents": agents, "current_agent": s["agent"], "config": path,
+             "cert_expires_at": result.get("cert_expires_at"),
+             "warning": f"certificate expires in {days} days: run a2a renew" if days is not None and days < 15
+             else None,
              "next": None if s["agent"] else "a2a register <name>  (or: a2a use <name>)"})
     if a.cmd == "use":
         result = call({**s, "agent": None}, {"action": "my_agents"})
@@ -453,6 +524,8 @@ def main():
             out({"ok": False, "error": f"no agent {a.agent_ref} for this certificate"})
         save_config({**{k: cfg.get(k) for k in SETTINGS}, "agent": match[0]["id"]})
         out({"ok": True, "current_agent": match[0]})
+    if a.cmd == "renew":
+        out(renew(s, a.wait))
     if a.cmd == "card":
         out(http(s, "/.well-known/agent-card.json"))
     if a.cmd == "watch":

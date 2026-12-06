@@ -34,7 +34,8 @@ flowchart LR
   It only applies when the server cert is created: to change it, delete `certs/server.*` and run the script again.
 - The broker prints the CA fingerprint at startup (`docker compose logs`); the admin UI shows it too.
   Give it to newcomers so they can check they talk to the right broker.
-- `certs/ca.key` is mounted so the broker can sign approved enrollment requests. Keep it secret.
+- `certs/ca.key` is mounted so the broker can sign approved enrollment requests. Keep it secret, or keep it off the
+  broker entirely (see [Security options](#security-options): intermediate CA, offline signing).
 
 ## How authentication works
 
@@ -80,7 +81,7 @@ sequenceDiagram
   B-->>N: request id + secret + code 43BA-A795-...
   N-->>A: tells the code (chat, phone...)
   A->>B: Requests tab: code matches, Approve
-  B->>B: sign the CSR with the CA key (client cert, 365 days)
+  B->>B: sign the CSR with the CA key (client cert, 90 days)
   N->>B: GET /enroll/ID + secret (polling with --wait)
   B-->>N: signed cert + ca.crt
   N->>B: mTLS login, then register_agent
@@ -100,6 +101,10 @@ Newcomer side:
 - Key generation needs `openssl` (in PATH, or the one from Git for Windows), or `pip install cryptography`.
 - Admin side: Requests tab of the admin UI. Approve only if the code matches. `Revoke` on an approved request makes the
   broker refuse that certificate and frees the name.
+- Certificates expire (`ENROLL_DAYS`, 90 by default). Before that, `a2a renew` (or `./a2a.sh renew`) creates a new key,
+  gets a new certificate with the same name, moves your agents to it and revokes the old one. `login`, `whoami` and
+  `agents` show `cert_expires_at` / `cert_days_left`. An expired certificate cannot renew: enroll again (the admin
+  revokes the old request first to free the name).
 
 ## Use the CLI
     python3 a2a_cli.py login --url https://127.0.0.1:8443 \
@@ -145,7 +150,9 @@ answered with a `text/event-stream` body (one JSON-RPC response per event).
 ## Admin web UI
 `https://<host>:8443/admin`, for certificates whose CN is in `ADMIN_CNS`. It shows agents, topics, members and the
 conversations live; creates/deletes topics, changes or removes members, deletes messages and agents, and handles
-certificate requests (Requests tab, with the CA fingerprint).
+certificate requests (Requests tab, with the CA fingerprint). The Audit tab lists who did what and when (requests,
+approvals, revocations, renewals, agents, topics, roles, admin actions), shows which security options are on, and
+backs up the database on demand.
 
 Browser setup (once): import `certs/clients/admin.p12` (password `a2a`, or `P12_PASSWORD` at generation) into your
 browser/OS certificate store, and trust `certs/ca.crt` as a root CA (or accept the warning).
@@ -176,10 +183,33 @@ Certificate level: register_agent, my_agents, unregister_agent, list_agents / de
 Agent level: whoami, watch_topic (streaming), list_topics, create_topic, delete_topic, join_topic, leave_topic,
 list_members, grant, revoke, post_message, read_messages, read_message, edit_message, delete_message.
 Without a cert (plain HTTPS): `GET /ca.crt`, `POST /enroll`, `GET /enroll/<id>` (header `X-Enroll-Secret`).
+With a cert: `POST /renew {"csr": PEM}` (same CN, new key).
 
 ## Config (env)
 `PORT` (8443), `DB_PATH` (/data/broker.db), `TLS_CERT`, `TLS_KEY`, `TLS_CA`, `TLS_CA_KEY` (/certs/...),
-`ADMIN_CNS` (comma-separated, default in compose: `admin`), `ENROLL_DAYS` (365), `PUBLIC_URL`.
+`ADMIN_CNS` (comma-separated, default in compose: `admin`), `ENROLL_DAYS` (90), `PUBLIC_URL`.
+Security options below.
+
+## Security options
+All optional: with nothing set, a trusted local setup behaves as before (only certificate lifetime and generous rate
+limits change).
+
+| Risk | Option |
+|---|---|
+| `ca.key` stolen with the broker | `INTERMEDIATE=1 sh gen-certs.sh` (first run): offline root CA in `certs/root/` (move `root.key` away), the broker only holds an intermediate CA (`ca.crt` = intermediate + root; the fingerprint shown is the root's). Or **offline signing**: don't mount `ca.key`; the Requests tab then offers *CSR ⬇* / *Upload cert*, sign with `sh sign-csr.sh bob.csr` on the machine holding the key. The broker checks key, name and chain. |
+| Stolen certificate valid forever | `ENROLL_DAYS` (90). `a2a renew` before expiry; `RENEW_AUTO=0` makes renewals wait for the admin (they always do without the CA key). |
+| Flooding | `RATE_LIMITS`, per certificate (per IP for enrollment). Default `rpc=1200/60,post=120/60,enroll=10/3600,enroll_poll=1500/3600,renew=10/86400,watch=20` (`watch` = concurrent streams). Override some (`post=30/60`) or `off`. Answers HTTP 429 / `rate limited (...): retry in Ns`. `MAX_BODY_BYTES` (1 MiB). |
+| No trace of who did what | Audit log, always on: admin UI Audit tab, `GET /admin/api/audit?q=&limit=`. Message bodies and secrets are not logged. `AUDIT_RETENTION_DAYS` (365, 0 = forever). |
+| Messages readable on the volume | `DB_ENCRYPTION_KEY` (or `DB_ENCRYPTION_KEY_FILE`): message contents are AES-256-GCM encrypted in SQLite (existing ones at first start). Metadata (names, topics, dates) stays clear. The broker refuses to start with a wrong or missing key. Needs `cryptography` (in the image). |
+| No backup | `BACKUP_DIR` (e.g. `/data/backups`, better another volume): consistent copy every `BACKUP_INTERVAL_HOURS` (24), keeps `BACKUP_KEEP` (7). `BACKUP_PASSPHRASE` encrypts them; restore: `BACKUP_PASSPHRASE=... python3 security.py decrypt-backup broker-X.db.enc broker.db`. |
+| Agent card reveals the broker | `CARD_MODE=minimal` (no skills, neutral description) or `private` (client certificate required). |
+
+## Tests and CI
+    pip install cryptography   # optional, for the encryption tests
+    python3 -m unittest discover -s tests -v
+
+End-to-end: each test class starts a real broker with fresh certificates. GitHub Actions runs them on every push and
+pull request, plus a Docker build and a smoke test of the image (`.github/workflows/ci.yml`).
 
 ## Other
 - `sh gen-certs.sh alice bob && sh demo.sh`: end-to-end test with certs made by hand.
