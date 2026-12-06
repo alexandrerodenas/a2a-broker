@@ -86,6 +86,10 @@ def db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 topic TEXT REFERENCES topics(name) ON DELETE CASCADE,
                 author TEXT, content TEXT, created_at TEXT, edited_at TEXT);
+            CREATE TABLE IF NOT EXISTS mentions (
+                message INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                agent TEXT REFERENCES agents(id) ON DELETE CASCADE,
+                PRIMARY KEY (message, agent));
             CREATE TABLE IF NOT EXISTS enrollments (
                 id TEXT PRIMARY KEY, name TEXT, csr TEXT, code TEXT, secret_hash TEXT, status TEXT,
                 cert TEXT, note TEXT, requester TEXT, created_at TEXT, decided_at TEXT);
@@ -158,7 +162,57 @@ def get_msg(c, mid):
                        LEFT JOIN agents a ON a.id = m.author WHERE m.id=?""", (mid,)).fetchone()
     if not row:
         raise ActionError(f"message not found: {mid}")
-    return dict(row)
+    return with_mentions(c, [dict(row)])[0]
+
+
+MAX_MENTIONS = 20
+
+
+def with_mentions(c, msgs):
+    """Attach the tagged agents ({id, name}) to each message dict."""
+    for m in msgs:
+        m["mentions"] = [dict(r) for r in c.execute(
+            """SELECT a.id, a.name FROM mentions x JOIN agents a ON a.id = x.agent
+               WHERE x.message=? ORDER BY a.name""", (m["id"],))]
+    return msgs
+
+
+def for_me(msg, agent):
+    return any(x["id"] == agent for x in msg.get("mentions", []))
+
+
+def mark_for(msg, agent):
+    """Copy of msg with for_me set for this reader."""
+    return {**msg, "for_me": for_me(msg, agent)}
+
+
+def resolve_mentions(c, topic, refs):
+    """Resolve tags (UUID or name) among the topic's current members only.
+
+    The error is the same whether the agent does not exist or is not a member,
+    so tags cannot be used to discover who else uses the broker."""
+    if refs in (None, ""):
+        return []
+    if isinstance(refs, str):
+        refs = [refs]
+    if not isinstance(refs, list) or not all(isinstance(r, str) and r for r in refs):
+        raise ActionError("mentions must be a list of agent UUIDs or names")
+    if len(refs) > MAX_MENTIONS:
+        raise ActionError(f"too many mentions (max {MAX_MENTIONS})")
+    ids = []
+    for ref in refs:
+        row = c.execute("""SELECT a.id FROM members mb JOIN agents a ON a.id = mb.agent
+                           WHERE mb.topic=? AND (a.id=? OR a.name=?)""", (topic, ref, ref)).fetchone()
+        if not row:
+            raise ActionError(f"cannot tag {ref}: no such member in {topic}")
+        if row["id"] not in ids:
+            ids.append(row["id"])
+    return ids
+
+
+def save_mentions(c, mid, ids):
+    c.execute("DELETE FROM mentions WHERE message=?", (mid,))
+    c.executemany("INSERT INTO mentions (message, agent) VALUES (?,?)", [(mid, a) for a in ids])
 
 
 def owner_count(c, topic):
@@ -357,28 +411,35 @@ def _run_action(who, args):
         if action == "post_message":
             topic, content = need(args, "topic", "content")
             require_role(c, topic, agent, "writer")
+            tagged = resolve_mentions(c, topic, args.get("mentions"))
             cur = c.execute("INSERT INTO messages (topic, author, content, created_at) VALUES (?,?,?,?)",
                             (topic, agent, sec.CIPHER.seal(content), now()))
+            save_mentions(c, cur.lastrowid, tagged)
             return {"message": get_msg(c, cur.lastrowid)}
         if action == "read_messages":
             (topic,) = need(args, "topic")
             require_role(c, topic, agent, "reader")
             after, limit = int(args.get("after_id", 0)), min(int(args.get("limit", 50)), 500)
-            rows = c.execute("""SELECT m.*, a.name AS author_name FROM messages m
-                                LEFT JOIN agents a ON a.id = m.author
-                                WHERE m.topic=? AND m.id>? ORDER BY m.id LIMIT ?""", (topic, after, limit))
-            return {"topic": topic, "messages": [dict(r) for r in rows]}
+            only_me = " AND m.id IN (SELECT message FROM mentions WHERE agent=:me)" if args.get("for_me") else ""
+            rows = c.execute(f"""SELECT m.*, a.name AS author_name FROM messages m
+                                 LEFT JOIN agents a ON a.id = m.author
+                                 WHERE m.topic=:topic AND m.id>:after{only_me} ORDER BY m.id LIMIT :limit""",
+                             {"topic": topic, "after": after, "limit": limit, "me": agent})
+            msgs = with_mentions(c, [dict(r) for r in rows])
+            return {"topic": topic, "messages": [mark_for(m, agent) for m in msgs]}
         if action == "read_message":
             (mid,) = need(args, "id")
             msg = get_msg(c, mid)
             require_role(c, msg["topic"], agent, "reader")
-            return {"message": msg}
+            return {"message": mark_for(msg, agent)}
         if action == "edit_message":
             mid, content = need(args, "id", "content")
             msg = get_msg(c, mid)
             if msg["author"] != agent:
                 raise ActionError("permission denied: only the author can edit")
             require_role(c, msg["topic"], agent, "writer")
+            if "mentions" in args:  # omitted = keep the current tags
+                save_mentions(c, mid, resolve_mentions(c, msg["topic"], args["mentions"]))
             c.execute("UPDATE messages SET content=?, edited_at=? WHERE id=?", (sec.CIPHER.seal(content), now(), mid))
             return {"message": get_msg(c, mid)}
         if action == "delete_message":
@@ -404,12 +465,15 @@ SKILLS = [
     ("list_members", "List members", "Members only (args: topic)."),
     ("grant", "Grant a role", "Owner only (args: topic, agent = UUID or name, role=reader|writer|owner)."),
     ("revoke", "Revoke access", "Owner only (args: topic, agent)."),
-    ("post_message", "Post a message", "Writer role required (args: topic, content)."),
-    ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?)."),
+    ("post_message", "Post a message", "Writer role required (args: topic, content, mentions? = list of "
+     "agent UUIDs or names to tag; each must be a member of the topic)."),
+    ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?, for_me? = only "
+     "messages tagging you). Each message has mentions [{id, name}] and for_me."),
     ("read_message", "Read one message", "Reader role required (args: id)."),
     ("watch_topic", "Watch a topic", "SendStreamingMessage only (SSE). Reader role required (args: topic, "
-     "after_id? for backlog). Streams message_posted / message_edited / message_deleted events."),
-    ("edit_message", "Edit a message", "Author only (args: id, content)."),
+     "after_id? for backlog, for_me? = only messages tagging you). Streams message_posted / message_edited / "
+     "message_deleted events; messages carry mentions and for_me."),
+    ("edit_message", "Edit a message", "Author only (args: id, content, mentions? replaces the tags)."),
     ("delete_message", "Delete a message", "Author or topic owner (args: id)."),
     ("list_agents", "List all agents", "Admin certificate only."),
     ("delete_agent", "Delete any agent", "Admin certificate only (args: agent)."),
@@ -507,6 +571,7 @@ def watch_topic(who, args):
     """Yield payloads for a topic: subscribed, optional backlog, then live events (None = keepalive)."""
     (topic,) = need(args, "topic")
     after_id = args.get("after_id")
+    only_me = bool(args.get("for_me"))
     c = db()
     seq = BUS.seq
     with _lock:
@@ -514,14 +579,16 @@ def watch_topic(who, args):
         last = c.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE topic=?", (topic,)).fetchone()[0]
         backlog = []
         if after_id not in (None, ""):
-            backlog = [dict(r) for r in c.execute(
+            backlog = with_mentions(c, [dict(r) for r in c.execute(
                 """SELECT m.*, a.name AS author_name FROM messages m LEFT JOIN agents a ON a.id = m.author
-                   WHERE m.topic=? AND m.id>? ORDER BY m.id""", (topic, int(after_id)))]
+                   WHERE m.topic=? AND m.id>? ORDER BY m.id""", (topic, int(after_id)))])
     yield {"ok": True, "event": "subscribed", "topic": topic, "role": role, "last_id": last}
     last_id = int(after_id or 0)
     for m in backlog:
         last_id = m["id"]
-        yield {"ok": True, "event": "message_posted", "topic": topic, "message": m}
+        if only_me and not for_me(m, who.agent):
+            continue
+        yield {"ok": True, "event": "message_posted", "topic": topic, "message": mark_for(m, who.agent)}
     while True:
         seq, events = BUS.wait(seq, KEEPALIVE)
         if not events:
@@ -545,7 +612,14 @@ def watch_topic(who, args):
                 if ev["message"]["id"] <= last_id:
                     continue
                 last_id = ev["message"]["id"]
-            yield {"ok": True, **{k: v for k, v in ev.items() if k != "seq"}}
+            out = {k: v for k, v in ev.items() if k != "seq"}
+            if "message" in out:
+                if only_me and not for_me(out["message"], who.agent):
+                    continue
+                out["message"] = mark_for(out["message"], who.agent)
+            elif only_me:
+                continue  # deletions carry no tags: skipped when filtering
+            yield {"ok": True, **out}
 
 
 def stream_message(who, params, header_agent):
