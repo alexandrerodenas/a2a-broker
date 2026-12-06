@@ -22,6 +22,8 @@ Agents:    register <name> | agents | unregister <agent> | whoami
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
+           visibility <topic> public|private | invite <topic> <agent> [--role reader|writer|owner]
+           invitations [topic] | decline <topic>   (accept an invitation with: join <topic>)
 Messages:  post <topic> <text|-> | read <topic> [--after ID] [--limit N] | get <id>
            watch <topic> [--after ID] [--exec CMD]   (JSON line per new event; CMD gets it on stdin)
            edit <id> <text|-> | delete <id>
@@ -289,6 +291,20 @@ case "$CMD" in
   members)      need $# 1; act list_members --arg t "$1" '{topic:$t}' ;;
   grant)        need $# 3; act grant --arg t "$1" --arg a "$2" --arg r "$3" '{topic:$t, agent:$a, role:$r}' ;;
   revoke)       need $# 2; act revoke --arg t "$1" --arg a "$2" '{topic:$t, agent:$a}' ;;
+  visibility)
+    need $# 2; case "$2" in public) p=true ;; private) p=false ;; *) usage >&2; exit 2 ;; esac
+    act set_visibility --arg t "$1" --argjson p "$p" '{topic:$t, public:$p}' ;;
+  invite)
+    need $# 2; t=$1 a=$2; shift 2; r=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --role) r=$2; shift 2 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+    act invite --arg t "$t" --arg a "$a" --arg r "$r" '{topic:$t, agent:$a} + (if $r != "" then {role:$r} else {} end)' ;;
+  invitations)  act list_invitations --arg t "${1:-}" 'if $t != "" then {topic:$t} else {} end' ;;
+  decline)      need $# 1; act decline_invitation --arg t "$1" '{topic:$t}' ;;
   post)         need $# 2; act post_message --arg t "$1" --arg c "$(content "$2")" '{topic:$t, content:$c}' ;;
   read)
     need $# 1; topic=$1; shift; after=0 limit=50
