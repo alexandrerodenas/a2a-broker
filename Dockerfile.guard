@@ -1,0 +1,24 @@
+# Broker image with the prompt-injection guard runtime (onnxruntime has no Alpine/musl wheels: Debian slim).
+# Build:            docker compose build   (with A2A_DOCKERFILE=Dockerfile.guard in .env)
+# Air-gapped image: put the model in ./models/prompt-guard first (python guards.py fetch-model
+#                   models/prompt-guard), build, then `docker save` / `docker load` on the isolated host.
+FROM python:3.13-slim
+# openssl signs certificate enrollment requests with the CA key
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements-guard.txt ./
+RUN pip install --no-cache-dir -r requirements-guard.txt "cryptography>=42"
+COPY app.py security.py metrics.py guards.py a2a_cli.py admin.html ./
+# pre-baked model (empty unless you fetched one into ./models before building)
+COPY models/ /models/
+RUN ln -s /app/a2a_cli.py /usr/local/bin/a2a && chmod +x a2a_cli.py \
+ && mkdir -p /data /models && chgrp -R 0 /data /models && chmod -R g=u /data /models
+# non-root (k8s without admin rights): group 0 can write /data and /models (first-start model download)
+USER 10001:0
+ENV DB_PATH=/data/broker.db PORT=8443 \
+    TLS_CERT=/certs/server.crt TLS_KEY=/certs/server.key TLS_CA=/certs/ca.crt TLS_CA_KEY=/certs/ca.key \
+    INJECTION_GUARD_MODEL_DIR=/models/prompt-guard HOME=/tmp TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1
+VOLUME /data
+EXPOSE 8443
+HEALTHCHECK --interval=30s --timeout=5s CMD ["python", "-c", "import os,ssl,urllib.request as u; u.urlopen('https://127.0.0.1:%s/health' % os.environ['PORT'], context=ssl._create_unverified_context(), timeout=4)"]
+CMD ["python", "-u", "app.py"]

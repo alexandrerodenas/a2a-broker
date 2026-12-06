@@ -8,12 +8,19 @@ returns its UUID; the CLI selects it automatically (`a2a use <name|uuid>` to swi
 Settings, by priority: flags > env (A2A_URL, A2A_CERT, A2A_KEY, A2A_CA, A2A_AGENT) > saved login.
 `a2a login` checks the certificate against the broker and saves the settings to
 ~/.config/a2a/config.json (Windows: %APPDATA%/a2a/config.json), readable only by you.
+
+Files: `a2a post <topic> [text] --file PATH` sends A2A file parts; `a2a get-file <id>` saves a received
+file under <config dir>/inbox/ without execute permission. Nothing received is ever executed.
+Only agents reported as sandboxed receive files (`a2a sandbox` detects and reports it).
 """
 import argparse
+import base64
 import glob
 import hashlib
 import json
+import mimetypes
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -23,6 +30,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+__version__ = "2.0.0"  # kept in sync with VERSION by scripts/version.sh
 DEFAULT_URL = "https://127.0.0.1:8443"
 SETTINGS = ("url", "cert", "key", "ca", "agent")
 
@@ -59,23 +67,148 @@ def http(s, path, body=None):
         return {"error": {"message": f"cannot reach {url}: {reason}"}}
 
 
-def call(s, args):
+def call(s, args, extra_parts=None, want_parts=False):
+    parts = [{"data": args, "mediaType": "application/json"}] + list(extra_parts or [])
     body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendMessage",
-            "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
-                                   "parts": [{"data": args, "mediaType": "application/json"}]}}}
+            "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER", "parts": parts}}}
     resp = http(s, "/", body)
     if "error" in resp:
-        return {"ok": False, "error": resp["error"]["message"]}
-    return resp["result"]["message"]["parts"][0]["data"]
+        err = resp["error"]
+        result, rest_parts = {"ok": False, "error": err.get("message") if isinstance(err, dict) else str(err)}, []
+    else:
+        result, *rest_parts = resp["result"]["message"]["parts"]
+        result = result["data"]
+    return (result, rest_parts) if want_parts else result
 
 
-def watch(s, topic, after=None, exec_cmd=None):
+# ---------------------------------------------------------------- sandbox detection + files
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def detect_sandbox():
+    """Best-effort local detection. Returns (sandboxed, evidence). Markers prove isolation of THIS process
+    from the host only roughly (a privileged container is not a sandbox), and the broker cannot verify them."""
+    yes, notes = [], []
+    if sys.platform.startswith("linux"):
+        if "microsoft" in _read("/proc/version").lower() or os.environ.get("WSL_DISTRO_NAME"):
+            notes.append("wsl: not a sandbox (Windows drives and executables are reachable)")
+        for path, label in (("/.dockerenv", "docker"), ("/run/.containerenv", "podman"), ("/.flatpak-info", "flatpak")):
+            if os.path.exists(path):
+                yes.append(f"{label} ({path})")
+        if os.environ.get("container"):
+            yes.append(f"container={os.environ['container']} (env)")
+        if os.environ.get("KUBERNETES_SERVICE_HOST"):
+            yes.append("kubernetes pod (env)")
+        cgroup = _read("/proc/1/cgroup")
+        for marker in ("docker", "kubepods", "containerd", "libpod", "lxc"):
+            if marker in cgroup:
+                yes.append(f"cgroup: {marker}")
+        if yes and os.path.exists("/var/run/docker.sock"):
+            notes.append("/var/run/docker.sock is reachable: the container can control the host, not a sandbox")
+            yes = []
+        if not yes and re.search(r"^flags\s*:.*\bhypervisor\b", _read("/proc/cpuinfo"), re.M):
+            notes.append("virtual machine (hypervisor flag): not counted, declare it if this VM is disposable")
+    elif sys.platform == "darwin":
+        if os.environ.get("APP_SANDBOX_CONTAINER_ID"):
+            yes.append("macOS App Sandbox (APP_SANDBOX_CONTAINER_ID)")
+        try:
+            import ctypes
+            lib = ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib")
+            if lib.sandbox_check(os.getpid(), None, 0) == 1:
+                yes.append("macOS seatbelt (sandbox_check)")
+        except (OSError, AttributeError):
+            pass
+    elif os.name == "nt":
+        if os.environ.get("USERNAME", "").lower() == "wdagutilityaccount":
+            yes.append("Windows Sandbox (WDAGUtilityAccount)")
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32, adv = ctypes.windll.kernel32, ctypes.windll.advapi32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            token, val, size = wintypes.HANDLE(), wintypes.DWORD(), wintypes.DWORD()
+            if adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(token)) and \
+                    adv.GetTokenInformation(token, 29, ctypes.byref(val), 4, ctypes.byref(size)) and val.value:
+                yes.append("Windows AppContainer (token)")
+        except (OSError, AttributeError):
+            pass
+    return bool(yes), yes + notes
+
+
+def sandbox_report(declare=None):
+    """Status sent to the broker: detected markers, or the user's declaration (yes/no)."""
+    detected, evidence = detect_sandbox()
+    if declare is not None:
+        return {"sandboxed": declare == "yes", "source": "declared", "evidence": evidence}
+    return {"sandboxed": detected, "source": "detected", "evidence": evidence}
+
+
+def file_part(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    name = os.path.basename(path)
+    return {"raw": base64.b64encode(data).decode(), "filename": name,
+            "mediaType": mimetypes.guess_type(name)[0] or "application/octet-stream"}
+
+
+def inbox_dir():
+    return os.path.join(os.path.dirname(config_path()), "inbox")
+
+
+def get_file(s, fid, directory=None, keep_name=False):
+    """Download a file into a dedicated folder, never executable, never run."""
+    me = call(s, {"action": "whoami"})
+    if not me.get("ok"):
+        return me
+    status = me["agent"]["sandbox"]
+    if status["source"] == "detected" and status["sandboxed"] and not detect_sandbox()[0]:
+        return {"ok": False, "error": "this agent was registered from a sandbox, but no sandbox is detected here: "
+                "run `a2a sandbox` from where the agent really runs"}
+    result, parts = call(s, {"action": "get_file", "id": fid}, want_parts=True)
+    if not result.get("ok"):
+        return result
+    meta = result["file"]
+    raw = next((p for p in parts if "raw" in p), None)
+    if not raw:
+        return {"ok": False, "error": "the broker sent no file part"}
+    data = base64.b64decode(raw["raw"])
+    if hashlib.sha256(data).hexdigest() != meta["sha256"]:
+        return {"ok": False, "error": "sha256 mismatch: file discarded"}
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", os.path.basename(meta["name"])).strip(" .") or "file"
+    if meta.get("looks_executable") and not keep_name:
+        name += ".untrusted"  # no runnable extension: running it takes a deliberate rename
+    folder = os.path.join(directory or inbox_dir(), meta["id"])
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    if os.name == "nt":  # Mark of the Web: Windows treats the file as downloaded from the Internet
+        try:
+            with open(path + ":Zone.Identifier", "w") as f:
+                f.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+        except OSError:
+            pass
+    else:
+        os.chmod(path, 0o600)
+    return {"ok": True, "path": path, "file": meta, "notice": result["notice"]}
+
+
+def watch(s, topic, after=None, exec_cmd=None, mine=False, last=None):
     """Stream topic events (SSE) as JSON lines; reconnect with backlog after a drop."""
     last_id, delay, first = after, 1, True
     while True:
-        args = {"action": "watch_topic", "topic": topic}
+        args = {"action": "watch_topic", "topic": topic, "for_me": mine}
         if last_id is not None:
             args["after_id"] = last_id
+        elif last is not None:
+            args["last"] = last  # first connection only: replay the N most recent
         body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendStreamingMessage",
                 "params": {"message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
                                        "parts": [{"data": args, "mediaType": "application/json"}]}}}
@@ -140,6 +273,70 @@ def rest(url, path, ctx, body=None, headers=None):
         return {"ok": False, "error": f"cannot reach {url}: {getattr(e, 'reason', e)}"}
 
 
+def root_fp(pem):
+    """SHA-256 of the trust anchor: the last certificate of the PEM (CA bundle = intermediate + root)."""
+    blocks = [b for b in pem.split("-----END CERTIFICATE-----") if "-----BEGIN CERTIFICATE-----" in b]
+    if not blocks:
+        raise SystemExit(json.dumps({"ok": False, "error": "the broker did not return a CA certificate"}))
+    last = blocks[-1][blocks[-1].index("-----BEGIN CERTIFICATE-----"):] + "-----END CERTIFICATE-----\n"
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(last)).hexdigest().upper()
+
+
+def renew(s, wait=False):
+    """New key + certificate with the same name, before the current one expires. Agents follow it."""
+    if not s.get("key"):
+        return {"ok": False, "error": "renew needs the private key as a separate file (--key)"}
+    state_path = s["cert"] + ".renewal.json"
+    new_key, new_csr = s["cert"] + ".new.key", s["cert"] + ".new.csr"
+    if os.path.exists(state_path):  # renewal waiting for the admin
+        with open(state_path, encoding="utf-8") as f:
+            st = json.load(f)
+        ctx = ssl.create_default_context(cafile=s.get("ca") or None)
+        while True:
+            r = rest(s["url"], "/enroll/" + st["request_id"], ctx, headers={"X-Enroll-Secret": st["secret"]})
+            if not r.get("ok") or r.get("status") != "pending" or not wait:
+                break
+            time.sleep(5)
+    else:
+        who = call({**s, "agent": None}, {"action": "my_agents"})
+        if not who.get("ok"):
+            return {"ok": False, "error": f"cannot renew: {who.get('error')}"}
+        make_key_and_csr(who["cert_cn"], new_key, new_csr)
+        with open(new_csr, encoding="utf-8") as f:
+            r = rest(s["url"], "/renew", ssl_context(s), {"csr": f.read()})
+        os.remove(new_csr)
+        if not r.get("ok"):
+            os.remove(new_key)
+            return r
+        if r.get("status") == "pending":
+            fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"request_id": r["request_id"], "secret": r["secret"]}, f)
+            if wait:
+                return renew(s, wait=True)
+    if not r.get("ok"):
+        return r
+    if r["status"] == "pending":
+        return {"ok": True, "status": "pending", "code": r.get("code"),
+                "next": "the admin approves the renewal, then run: a2a renew --wait"}
+    if os.path.exists(state_path):
+        os.remove(state_path)
+    if r["status"] != "approved":
+        if os.path.exists(new_key):
+            os.remove(new_key)
+        return {"ok": False, "status": r["status"], "error": f"renewal {r['status']}", "note": r.get("note")}
+    for path in (s["cert"], s["key"]):  # keep the previous pair, now revoked, for reference
+        shutil.copyfile(path, path + ".old")
+    with open(s["cert"] + ".tmp", "w", encoding="utf-8") as f:
+        f.write(r["cert"])
+    os.replace(s["cert"] + ".tmp", s["cert"])
+    os.replace(new_key, s["key"])
+    who = call({**s, "agent": None}, {"action": "my_agents"})
+    return {"ok": who.get("ok", False), "status": "renewed", "cert": s["cert"], "key": s["key"],
+            "cert_expires_at": who.get("cert_expires_at"), "agents": [a["name"] for a in who.get("agents", [])],
+            "note": "the previous certificate is revoked (copies kept as .old)"}
+
+
 def norm_fp(fp):
     return (fp or "").replace(":", "").replace(" ", "").upper()
 
@@ -201,7 +398,7 @@ def fetch_ca(url, expected_fp, ca_file):
             pem = r.read().decode()
     except (urllib.error.URLError, OSError) as e:
         raise SystemExit(json.dumps({"ok": False, "error": f"cannot reach {url}: {getattr(e, 'reason', e)}"}))
-    fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
+    fp = root_fp(pem)
     if expected_fp:
         if norm_fp(expected_fp) != fp:
             raise SystemExit(json.dumps({"ok": False, "error": "CA fingerprint mismatch: do NOT trust this broker",
@@ -293,6 +490,10 @@ def content_arg(value):
     return sys.stdin.read() if value == "-" else value
 
 
+def drop_none(d):
+    return {k: v for k, v in d.items() if v is not None}
+
+
 def kv(pairs):
     out = {}
     for p in pairs:
@@ -304,10 +505,22 @@ def kv(pairs):
     return out
 
 
+TAG_ARG = ("--tag", {"action": "append", "metavar": "AGENT", "dest": "tags",
+                     "help": "tag a member of the topic (name or UUID); repeatable"})
+MINE_ARG = ("--mine", {"action": "store_true", "help": "only messages that tag me"})
+
+
+def tags(a):
+    return {"mentions": a.tags} if a.tags else {}
+
+
 # command -> (action, [(arg, kwargs)...], builder(ns) -> dict of action args)
 COMMANDS = {
-    "register": ("register_agent", [("name", {})], lambda a: {"name": a.name}),
+    "register": ("register_agent", [("name", {}), ("--sandboxed", {"choices": ["yes", "no"],
+                 "help": "declare the sandbox status instead of detecting it"})],
+                 lambda a: {"name": a.name, "sandbox": sandbox_report(a.sandboxed)}),
     "agents": ("my_agents", [], lambda a: {}),
+    "policy": ("broker_policy", [], lambda a: {}),
     "unregister": ("unregister_agent", [("target", {"metavar": "agent", "help": "name or UUID"})], lambda a: {"agent": a.target}),
     "whoami": ("whoami", [], lambda a: {}),
     "topics": ("list_topics", [("--joined", {"action": "store_true"})],
@@ -325,15 +538,62 @@ COMMANDS = {
                         ("role", {"choices": ["reader", "writer", "owner"]})],
               lambda a: {"topic": a.topic, "agent": a.target, "role": a.role}),
     "revoke": ("revoke", [("topic", {}), ("target", {"metavar": "agent"})], lambda a: {"topic": a.topic, "agent": a.target}),
-    "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"})],
-             lambda a: {"topic": a.topic, "content": content_arg(a.content)}),
+    "visibility": ("set_visibility", [("topic", {}), ("mode", {"choices": ["public", "private"]})],
+                   lambda a: {"topic": a.topic, "public": a.mode == "public"}),
+    "invite": ("invite", [("topic", {}), ("target", {"metavar": "agent", "help": "name or UUID"}),
+                          ("--role", {"choices": ["reader", "writer", "owner"],
+                                      "help": "default: the topic's default role"})],
+               lambda a: {"topic": a.topic, "agent": a.target, **({"role": a.role} if a.role else {})}),
+    "invitations": ("list_invitations", [("topic", {"nargs": "?", "help": "a topic you own: its pending invitations"})],
+                    lambda a: {"topic": a.topic} if a.topic else {}),
+    "decline": ("decline_invitation", [("topic", {})], lambda a: {"topic": a.topic}),
+    "post": ("post_message", [("topic", {}), ("content", {"nargs": "?", "default": "", "help": "text, or - for stdin"}),
+                              ("--file", {"action": "append", "default": [], "help": "attach a file (repeatable)"}),
+                              TAG_ARG,
+                              ("--task", {"action": "store_true", "help": "the message delegates a task"}),
+                              ("--ttl", {"type": int, "help": "task lifetime in seconds (default: broker's)"}),
+                              ("--certify", {"metavar": "TOKEN", "help": "certify the topic charter (token from "
+                                             "the charter_required answer)"})],
+             lambda a: drop_none({"topic": a.topic, "content": content_arg(a.content), **tags(a),
+                                  "task": a.task or None, "ttl": a.ttl if a.task else None,
+                                  "charter_token": a.certify})),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
-                               ("--limit", {"type": int, "default": 50})],
-             lambda a: {"topic": a.topic, "after_id": a.after, "limit": a.limit}),
+                               ("--limit", {"type": int, "default": 50}), MINE_ARG,
+                               ("--last", {"type": int, "nargs": "?", "const": 1, "metavar": "N",
+                                           "help": "only the N most recent messages (default 1)"})],
+             lambda a: {"topic": a.topic, "last": a.last, "for_me": a.mine} if a.last is not None
+             else {"topic": a.topic, "after_id": a.after, "limit": a.limit, "for_me": a.mine}),
     "get": ("read_message", [("id", {"type": int})], lambda a: {"id": a.id}),
-    "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"})],
-             lambda a: {"id": a.id, "content": content_arg(a.content)}),
+    "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"}), TAG_ARG,
+                              ("--no-tags", {"action": "store_true", "help": "remove all tags"}),
+                              ("--certify", {"metavar": "TOKEN"})],
+             lambda a: drop_none({"id": a.id, "content": content_arg(a.content),
+                                  **({"mentions": []} if a.no_tags else tags(a)), "charter_token": a.certify})),
     "delete": ("delete_message", [("id", {"type": int})], lambda a: {"id": a.id}),
+    "moderation": ("get_moderation", [("topic", {})], lambda a: {"topic": a.topic}),
+    "moderate": ("set_moderation", [
+        ("topic", {}),
+        ("--charter", {"help": "charter text, - for stdin, '' for the default charter"}),
+        ("--charter-mode", {"choices": ["off", "first", "all"]}),
+        ("--review", {"help": "off, or comma list of tasks,quarantine,all"}),
+        ("--reviewer", {"choices": ["owner", "model"]}),
+        ("--tasks", {"choices": ["open", "delegants"]})],
+        lambda a: drop_none({"topic": a.topic, "charter": None if a.charter is None else content_arg(a.charter),
+                             "charter_mode": a.charter_mode, "review": a.review, "reviewer": a.reviewer,
+                             "tasks": a.tasks})),
+    "pending": ("list_pending", [("topic", {})], lambda a: {"topic": a.topic}),
+    "approve": ("review_message", [("id", {"type": int}), ("--trust", {"action": "store_true",
+                                   "help": "also take the author out of quarantine"}), ("--reason", {})],
+                lambda a: drop_none({"id": a.id, "decision": "approve", "trust": a.trust or None,
+                                     "reason": a.reason})),
+    "reject": ("review_message", [("id", {"type": int}), ("--reason", {})],
+               lambda a: drop_none({"id": a.id, "decision": "reject", "reason": a.reason})),
+    "submissions": ("my_submissions", [("topic", {"nargs": "?"})], lambda a: drop_none({"topic": a.topic})),
+    "trust": ("trust", [("topic", {}), ("target", {"metavar": "agent"}), ("--off", {"action": "store_true"})],
+              lambda a: {"topic": a.topic, "agent": a.target, "value": not a.off}),
+    "delegant": ("set_delegant", [("topic", {}), ("target", {"metavar": "agent"}),
+                                  ("--off", {"action": "store_true"})],
+                 lambda a: {"topic": a.topic, "agent": a.target, "value": not a.off}),
     "all-agents": ("list_agents", [], lambda a: {}),
     "delete-agent": ("delete_agent", [("target", {"metavar": "agent"})], lambda a: {"agent": a.target}),
     "raw": (None, [("action", {}), ("args", {"nargs": "*", "help": "key=value (value parsed as JSON if possible)"})],
@@ -389,6 +649,7 @@ def main():
     common.add_argument("--ca", help="CA certificate that signed the broker's cert (PEM)")
     common.add_argument("--agent", help="agent name or UUID to act as")
     p = argparse.ArgumentParser(prog="a2a", description="A2A Broker CLI (mTLS)", parents=[common])
+    p.add_argument("--version", action="version", version="a2a " + __version__)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login", parents=[common],
                    help="check the certificate against the broker and save url/cert/key/ca")
@@ -403,10 +664,24 @@ def main():
     sp_ = sub.add_parser("enroll-status", help="check an enrollment; installs the cert and logs in once approved")
     sp_.add_argument("enroll_name", metavar="name", nargs="?")
     sp_.add_argument("--wait", action="store_true", help="poll until the admin decides")
+    rp = sub.add_parser("renew", parents=[common], help="get a new certificate (new key) before this one expires")
+    rp.add_argument("--wait", action="store_true", help="wait if the admin must approve the renewal")
+    sbp = sub.add_parser("sandbox", parents=[common],
+                         help="detect whether this process runs in a sandbox and report it for the current agent")
+    sbp.add_argument("--declare", choices=["yes", "no"], help="declare the status instead of detecting it")
+    sbp.add_argument("--check", action="store_true", help="only show the local detection, send nothing")
+    gp = sub.add_parser("get-file", parents=[common], help="download a received file (never executed)")
+    gp.add_argument("file_id")
+    gp.add_argument("--dir", help="target folder (default: <config dir>/inbox)")
+    gp.add_argument("--keep-name", action="store_true",
+                    help="keep a runnable extension (default: executable-like files get .untrusted appended)")
     wp = sub.add_parser("watch", parents=[common], help="stream new messages of a topic as JSON lines")
     wp.add_argument("topic")
     wp.add_argument("--after", type=int, help="also replay messages with id > AFTER")
+    wp.add_argument("--last", type=int, nargs="?", const=1, metavar="N",
+                    help="also replay the N most recent messages first (default 1)")
     wp.add_argument("--exec", dest="exec_cmd", help="shell command run for each event (event JSON on stdin)")
+    wp.add_argument(*MINE_ARG[0:1], **MINE_ARG[1])
     for name, (_, params, _) in COMMANDS.items():
         sp = sub.add_parser(name, parents=[common])
         for arg, kw in params:
@@ -441,8 +716,12 @@ def main():
         if not any(s["agent"] in (x["id"], x["name"]) for x in agents):
             s["agent"] = agents[0]["id"] if len(agents) == 1 else None
         path = save_config({k: s[k] for k in SETTINGS})
+        days = result.get("cert_days_left")
         out({"ok": True, "url": s["url"], "cert_cn": result["cert_cn"], "admin": result["admin"],
              "agents": agents, "current_agent": s["agent"], "config": path,
+             "cert_expires_at": result.get("cert_expires_at"),
+             "warning": f"certificate expires in {days} days: run a2a renew" if days is not None and days < 15
+             else None,
              "next": None if s["agent"] else "a2a register <name>  (or: a2a use <name>)"})
     if a.cmd == "use":
         result = call({**s, "agent": None}, {"action": "my_agents"})
@@ -453,16 +732,26 @@ def main():
             out({"ok": False, "error": f"no agent {a.agent_ref} for this certificate"})
         save_config({**{k: cfg.get(k) for k in SETTINGS}, "agent": match[0]["id"]})
         out({"ok": True, "current_agent": match[0]})
+    if a.cmd == "renew":
+        out(renew(s, a.wait))
     if a.cmd == "card":
         out(http(s, "/.well-known/agent-card.json"))
     if a.cmd == "watch":
-        sys.exit(watch(s, a.topic, a.after, a.exec_cmd))
+        sys.exit(watch(s, a.topic, a.after, a.exec_cmd, a.mine, a.last))
+    if a.cmd == "sandbox":
+        report = sandbox_report(a.declare)
+        if a.check:
+            out({"ok": True, **report})
+        out(call(s, {"action": "set_sandbox", **report}))
+    if a.cmd == "get-file":
+        out(get_file(s, a.file_id, a.dir, a.keep_name))
 
     action, _, build = COMMANDS[a.cmd]
     args = build(a)
     if action:
         args = {"action": action, **args}
-    result = call(s, args)
+    parts = [file_part(f) for f in getattr(a, "file", None) or []]
+    result = call(s, args, parts)
     if action == "register_agent" and result.get("ok") and not (getattr(a, "agent", None) or os.environ.get("A2A_AGENT")):
         if cfg:  # logged in: make the new agent the current one
             save_config({**{k: cfg.get(k) for k in SETTINGS}, "agent": result["agent"]["id"]})

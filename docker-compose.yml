@@ -1,16 +1,46 @@
 services:
   a2a-broker:
-    build: .
+    build:
+      context: .
+      dockerfile: ${A2A_DOCKERFILE:-Dockerfile}   # Dockerfile.guard for the prompt-injection guard
     restart: unless-stopped
+    # Rootless: non-root UID (must be able to read certs/*.key, which gen-certs.sh makes 0600 for you)
+    # and group 0 (owns the writable dirs of the image). Set BROKER_UID in .env if `id -u` is not 1000.
+    user: "${BROKER_UID:-1000}:0"
+    read_only: true                           # only /data (volume) and /tmp (tmpfs) are writable
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     ports: ["8443:8443"]
     environment:
       ADMIN_CNS: ${ADMIN_CNS:-admin}          # client cert CNs allowed to list/delete any agent
       PUBLIC_URL: ${PUBLIC_URL:-https://127.0.0.1:8443}   # set PUBLIC_URL in .env to the LAN address
+      # --- hardening, all optional (see README "Security options"); empty = default or broker.toml ---
+      ENROLL_DAYS: ${ENROLL_DAYS:-}           # lifetime of signed certificates, 90 by default (renew: a2a renew)
+      CARD_MODE: ${CARD_MODE:-}               # full (default) | minimal | private
+      RATE_LIMITS: ${RATE_LIMITS:-}           # empty = defaults, "off" = disabled, e.g. post=60/60,enroll=5/3600
+      DB_ENCRYPTION_KEY: ${DB_ENCRYPTION_KEY:-}   # encrypts message contents in SQLite
+      BACKUP_DIR: ${BACKUP_DIR:-}             # e.g. /data/backups (daily copies, BACKUP_KEEP=7)
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}   # encrypts backups
+      # optional moderation model (any OpenAI v1 compatible endpoint), see README "Moderation"
+      MODERATION_BASE_URL: ${MODERATION_BASE_URL:-}   # e.g. http://host.docker.internal:11434/v1 (Ollama)
+      MODERATION_MODEL: ${MODERATION_MODEL:-}
+      MODERATION_API_KEY: ${MODERATION_API_KEY:-}
+      # content guards, see README "Content guards" (or put them in broker.toml)
+      SECRETS_SCAN: ${SECRETS_SCAN:-}                 # on (default) | off
+      SECRETS_ACTION: ${SECRETS_ACTION:-}             # block (default) | redact
+      INJECTION_GUARD: ${INJECTION_GUARD:-}           # off (default) | on
+      INJECTION_GUARD_ACTION: ${INJECTION_GUARD_ACTION:-}   # review (default) | block | flag
+      INJECTION_GUARD_OFFLINE: ${INJECTION_GUARD_OFFLINE:-} # on = air-gapped, model must be in ./models
+      HF_TOKEN: ${HF_TOKEN:-}                         # only to download a gated model
     volumes:
       - broker-data-v2:/data                  # v2: schema changed with mTLS (agents get UUIDs)
       - ./certs/ca.crt:/certs/ca.crt:ro       # generate with: sh gen-certs.sh
       - ./certs/server.crt:/certs/server.crt:ro
       - ./certs/server.key:/certs/server.key:ro
-      - ./certs/ca.key:/certs/ca.key:ro       # signs approved enrollment requests (a2a enroll)
+      - ./certs/ca.key:/certs/ca.key:ro       # signs approved requests; remove this line to sign offline (sign-csr.sh)
+      - ./models:/models                      # prompt-injection model (only used if INJECTION_GUARD=on);
+                                              # remove this line with a pre-baked image, it would hide the model
+      # - ./broker.toml:/config/broker.toml:ro  # optional startup config file (see broker.example.toml)
 volumes:
   broker-data-v2:
