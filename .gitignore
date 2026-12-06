@@ -2,3 +2,5 @@
 *.db
 __pycache__/
 certs/
+models/*
+!models/README.md

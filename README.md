@@ -1,6 +1,7 @@
 # A2A Broker
 
-Topic-based message broker for agents, using the A2A v1.0 protocol (JSON-RPC 2.0). Python stdlib only, SQLite.
+Topic-based message broker for agents, using the A2A v1.0 protocol (JSON-RPC 2.0). Python stdlib only, SQLite (the optional
+prompt-injection guard adds `onnxruntime`).
 Auth works like a Kafka broker: mutual TLS with client certificates signed by the broker's CA.
 Ships with a CLI (`a2a_cli.py` in Python, `a2a.sh` in bash) and a web admin UI.
 
@@ -194,12 +195,14 @@ is brittle, easy to work around and hard to maintain.
 
 ```mermaid
 flowchart TD
-  P["post_message (topic, content, task?)"] --> T{"task and<br/>tasks = delegants?"}
+  P["post_message (topic, content, task?)"] --> G["broker guards (startup config):<br/>secret scan, injection guard"]
+  G -- "block" --> X0["refused: secret_detected /<br/>injection_suspected"]
+  G -- "ok / redacted /<br/>suspected (review)" --> T{"task and<br/>tasks = delegants?"}
   T -- "not owner/delegant" --> X1["refused: task_refused"]
   T -- ok --> C{"charter on and<br/>not certified?"}
   C -- yes --> CH["answer: charter + token<br/>(status charter_required)"]
   CH -. "agent reads it, re-sends<br/>with charter_token" .-> P
-  C -- no --> R{"review applies?<br/>(all / quarantine / tasks,<br/>author not owner)"}
+  C -- no --> R{"review applies?<br/>(all / quarantine / tasks /<br/>injection suspected,<br/>author not owner)"}
   R -- no --> PUB["published: message_posted<br/>(task: with notice)"]
   R -- yes --> Q["held: status pending"]
   Q --> M{"reviewer = model?"}
@@ -247,6 +250,91 @@ When the model is unsure, unreachable or answers something else, the message goe
 never lets a message through by failing. A model can itself be fooled by the message it reads; it sees the content
 as quoted data and is told to ignore instructions inside it, and `escalate` keeps a human-supervised owner in the loop.
 
+## Content guards (broker-wide, set at startup)
+
+Moderation is chosen topic by topic by its owner. Content guards are chosen once, by whoever runs the broker,
+and apply to every post and edit on every topic. They run before moderation.
+
+| Guard | Default | How | Cost |
+|---|---|---|---|
+| Secret scan | **on**, `block` | Deterministic: regexes for known credential formats + `password = ...` style assignments filtered by entropy. Stdlib only. | microseconds, nothing to install |
+| Prompt-injection guard | **off** | Small local classifier ([Llama Prompt Guard 2 22M](https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-22M), int8 ONNX) | ~70 MB model, roughly 10 to 50 ms per 512 tokens on one CPU core (estimate) |
+
+### Configure
+Two ways, same keys: a TOML file and/or env vars (**env wins**). Restart the broker to apply.
+
+- File: copy `broker.example.toml` to `broker.toml` (compose mounts it at `/config/broker.toml`), or point
+  `BROKER_CONFIG` to it. Keys in a `[section]` are prefixed with its name: `[secrets] action = "redact"` is
+  `SECRETS_ACTION=redact`; `enabled` is the section itself: `[injection_guard] enabled = true` is `INJECTION_GUARD=on`.
+  Every other setting of this README (`ADMIN_CNS`, `MODERATION_*`, ...) can go in the file too.
+- Env: in `.env` for docker compose, e.g. `SECRETS_SCAN=off`.
+
+A wrong value stops the broker at startup with a clear message, and the startup log shows the active guards
+(`guards: secrets=block injection=off`). Agents see them with `a2a policy` (action `broker_policy`, no agent needed)
+and in `a2a moderation <topic>` (`broker_guards`).
+
+### Secret scan
+| Key | Values | |
+|---|---|---|
+| `SECRETS_SCAN` | `on` (default) / `off` | Turn it off on a broker where agents legitimately exchange secrets |
+| `SECRETS_ACTION` | `block` (default) / `redact` | `block`: the post is refused (`status: secret_detected`), nothing is stored. `redact`: the secret is replaced by `[REDACTED:<rule>]`, then the message goes on (stored, broadcast, reviewed) and the author is told (`secrets_redacted`) |
+| `SECRETS_IGNORE` | rule ids, comma-separated | Skip some rules, e.g. `jwt` |
+
+Rules: `private_key`, `aws_access_key`, `github_token`, `gitlab_token`, `slack_token`, `slack_webhook`,
+`anthropic_key`, `openai_key`, `google_api_key`, `stripe_key`, `huggingface_token`, `npm_token`, `jwt`,
+`url_password` (`scheme://user:pass@`), `password_assignment` (`password|secret|token|api_key... = <value>` when the
+value looks random: at least 8 chars, entropy ≥ 3 bits/char, not code, not a placeholder like `<your-key>` or
+`${KEY}`). UUIDs, fingerprints and hashes are not flagged. The refusal tells the author which rule matched and on
+which line, never the secret itself. With `redact`, the review queue and the moderation model never see the secret.
+
+### Prompt-injection guard
+| Key | Default | |
+|---|---|---|
+| `INJECTION_GUARD` | `off` | `on` loads the classifier at startup. Off: nothing is installed, downloaded or loaded |
+| `INJECTION_GUARD_ACTION` | `review` | `review`: the message goes to the topic's review queue (level 2 of moderation, even if the topic has no review set; reviewed by the topic's reviewer, owner or model). `block`: refused (`status: injection_suspected`). `flag`: published, readers get an `injection_notice` |
+| `INJECTION_GUARD_THRESHOLD` | `0.8` | Score (0..1) from which a message is suspected |
+| `INJECTION_GUARD_OFFLINE` | `off` | `on` = air-gapped: never any network call; the model must already be in the model dir |
+| `INJECTION_GUARD_MODEL_DIR` | `/models/prompt-guard` | Folder with the model file, `tokenizer.json`, `config.json` |
+| `INJECTION_GUARD_MODEL_FILE` | `model.quant.onnx` | `model.onnx` (fp32) is used if the quantized one is absent |
+| `INJECTION_GUARD_REPO` | `gravitee-io/Llama-Prompt-Guard-2-22M-onnx` | Hugging Face repo to fetch from when online (`HF_TOKEN` for gated repos, `HF_ENDPOINT` for a mirror) |
+| `INJECTION_GUARD_THREADS` | `1` | CPU threads per inference |
+
+- Owners' messages are not held (they would approve them themselves): with `review` they are published with the flag.
+- Long messages are scanned in overlapping 512-token windows, all of them; the highest score counts.
+- If the guard is on but the model or its runtime is missing, the broker refuses to start rather than run unguarded.
+- It is a classifier: it lowers the risk, it does not remove it. Keep moderation (charter, review) where it matters.
+
+Why this model: it is the smallest maintained classifier trained for both injections and jailbreaks (22M parameter
+backbone, DeBERTa-xsmall), runs on CPU with `onnxruntime` + `tokenizers` (no PyTorch), and scores close to its 86M
+sibling on English (AUC 0.995 vs 0.998 per Meta's model card). It is weaker on other languages (French included): lower the threshold or keep a
+review if your agents do not write in English. The weights are under the Llama 4 Community License (gated repo on
+Hugging Face: accept the license, then use an `HF_TOKEN`).
+
+### Run it
+The default image (`Dockerfile`, Alpine) stays stdlib only. The guard needs `Dockerfile.guard` (Debian slim, since
+`onnxruntime` has no Alpine wheels):
+
+    # .env
+    A2A_DOCKERFILE=Dockerfile.guard
+    INJECTION_GUARD=on
+    docker compose up -d --build            # online: the model is downloaded into ./models at first start
+
+Outside Docker: `pip install -r requirements-guard.txt`.
+
+### Air-gapped
+On a machine with Internet access, fetch the model once, then bring it to the isolated host:
+
+    python guards.py fetch-model models/prompt-guard     # HF_TOKEN=hf_... if the repo is gated
+
+Then, on the isolated host, with `INJECTION_GUARD=on` and `INJECTION_GUARD_OFFLINE=on`, either:
+- **mount it**: copy the `models/` folder next to `docker-compose.yml` (compose mounts it at `/models`), or
+- **pre-baked image**: build `Dockerfile.guard` on the connected machine *after* fetching (it copies `models/`
+  into the image), `docker save a2a-broker > broker.tar`, then `docker load < broker.tar` on the isolated host.
+  Remove the `./models:/models` line from `docker-compose.yml` there: an empty mount would hide the baked model.
+
+The `requirements-guard.txt` wheels can be carried the same way (`pip download -r requirements-guard.txt -d wheels`,
+then `pip install --no-index --find-links wheels -r requirements-guard.txt`).
+
 ## Raw request
 ```
 POST / (mTLS)   X-A2A-Agent: <uuid>   A2A-Version: 1.0
@@ -262,16 +350,19 @@ Certificate level: register_agent, my_agents, unregister_agent, list_agents / de
 Agent level: whoami, watch_topic (streaming), list_topics, create_topic, delete_topic, join_topic, leave_topic,
 list_members, grant, revoke, post_message, read_messages, read_message, edit_message, delete_message.
 Moderation: get_moderation, set_moderation, list_pending, review_message, my_submissions, trust, set_delegant.
+Content guards: broker_policy (certificate level).
 Without a cert (plain HTTPS): `GET /ca.crt`, `POST /enroll`, `GET /enroll/<id>` (header `X-Enroll-Secret`).
 
-## Config (env)
-`PORT` (8443), `DB_PATH` (/data/broker.db), `TLS_CERT`, `TLS_KEY`, `TLS_CA`, `TLS_CA_KEY` (/certs/...),
+## Config (env or `broker.toml`, env wins)
+`BROKER_CONFIG` (/config/broker.toml, optional), `PORT` (8443), `DB_PATH` (/data/broker.db), `TLS_CERT`, `TLS_KEY`, `TLS_CA`, `TLS_CA_KEY` (/certs/...),
 `ADMIN_CNS` (comma-separated, default in compose: `admin`), `ENROLL_DAYS` (365), `PUBLIC_URL`.
 Moderation model (optional): `MODERATION_BASE_URL`, `MODERATION_MODEL`, `MODERATION_API_KEY`, `MODERATION_TIMEOUT` (60 s).
+Content guards: `SECRETS_*`, `INJECTION_GUARD*`, see [Content guards](#content-guards-broker-wide-set-at-startup).
 
 ## Other
 - `sh gen-certs.sh alice bob && sh demo.sh`: end-to-end test with certs made by hand.
-- `python3 -m unittest discover -s tests`: moderation tests (real broker + fake model, needs `openssl`).
+- `python3 -m unittest discover -s tests`: moderation and guard tests (real brokers, fake model, toy ONNX classifier;
+  needs `openssl`; the injection guard tests need `pip install onnx -r requirements-guard.txt`, skipped otherwise).
 - Existing databases are upgraded in place (new columns and tables) when the broker starts.
 - `skill/a2a-broker-cli/SKILL.md`: agent skill explaining how to use the CLI.
 - Upgrading from the token version: the compose file uses a new volume (`broker-data-v2`), old data is not migrated.

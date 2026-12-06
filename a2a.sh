@@ -18,7 +18,7 @@ usage: a2a.sh [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|U
 Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--wait] | enroll-status [name] [--wait]
            (get a client certificate signed by the broker after admin approval; needs openssl)
 Session:   login | logout | use <agent> | card
-Agents:    register <name> | agents | unregister <agent> | whoami
+Agents:    register <name> | agents | unregister <agent> | whoami | policy (broker content guards)
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
@@ -273,6 +273,7 @@ case "$CMD" in
     fi
     out "$r" ;;
   agents)       act my_agents '{}' ;;
+  policy)       act broker_policy '{}' ;;
   unregister)   need $# 1; act unregister_agent --arg a "$1" '{agent:$a}' ;;
   whoami)       act whoami '{}' ;;
   topics)       act list_topics --argjson j "$([ "${1:-}" = "--joined" ] && echo true || echo false)" '{joined_only:$j}' ;;

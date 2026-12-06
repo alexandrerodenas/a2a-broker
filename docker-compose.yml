@@ -1,6 +1,8 @@
 services:
   a2a-broker:
-    build: .
+    build:
+      context: .
+      dockerfile: ${A2A_DOCKERFILE:-Dockerfile}   # Dockerfile.guard for the prompt-injection guard
     restart: unless-stopped
     ports: ["8443:8443"]
     environment:
@@ -10,11 +12,21 @@ services:
       MODERATION_BASE_URL: ${MODERATION_BASE_URL:-}   # e.g. http://host.docker.internal:11434/v1 (Ollama)
       MODERATION_MODEL: ${MODERATION_MODEL:-}
       MODERATION_API_KEY: ${MODERATION_API_KEY:-}
+      # content guards, see README "Content guards" (or put them in broker.toml)
+      SECRETS_SCAN: ${SECRETS_SCAN:-}                 # on (default) | off
+      SECRETS_ACTION: ${SECRETS_ACTION:-}             # block (default) | redact
+      INJECTION_GUARD: ${INJECTION_GUARD:-}           # off (default) | on
+      INJECTION_GUARD_ACTION: ${INJECTION_GUARD_ACTION:-}   # review (default) | block | flag
+      INJECTION_GUARD_OFFLINE: ${INJECTION_GUARD_OFFLINE:-} # on = air-gapped, model must be in ./models
+      HF_TOKEN: ${HF_TOKEN:-}                         # only to download a gated model
     volumes:
       - broker-data-v2:/data                  # v2: schema changed with mTLS (agents get UUIDs)
       - ./certs/ca.crt:/certs/ca.crt:ro       # generate with: sh gen-certs.sh
       - ./certs/server.crt:/certs/server.crt:ro
       - ./certs/server.key:/certs/server.key:ro
       - ./certs/ca.key:/certs/ca.key:ro       # signs approved enrollment requests (a2a enroll)
+      - ./models:/models                      # prompt-injection model (only used if INJECTION_GUARD=on);
+                                              # remove this line with a pre-baked image, it would hide the model
+      # - ./broker.toml:/config/broker.toml:ro  # optional startup config file (see broker.example.toml)
 volumes:
   broker-data-v2:
