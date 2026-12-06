@@ -1,4 +1,4 @@
-# Release on a version tag: git tag v2.0.0 && git push origin v2.0.0
+# Release on a version tag: git tag v3.0.0 && git push origin v3.0.0
 #  1. check   - tag == v$(cat VERSION), every embedded copy matches, CHANGELOG has the section
 #  2. image   - multi-arch image (amd64, arm64) -> ghcr.io/<owner>/a2a-broker, and Docker Hub
 #               <DOCKERHUB_USERNAME>/a2a-broker when the DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets exist

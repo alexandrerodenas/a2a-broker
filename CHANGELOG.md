@@ -6,6 +6,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-06
+
+### Upgrade notes (breaking)
+- The image runs rootless (UID 10001 / GID 0, read-only root filesystem; compose uses `${BROKER_UID:-1000}:0`):
+  a `/data` volume created by the old root image must be chowned once (see README, "Upgrading").
+- Content guards: the secret scan is on by default (`block`) and refuses posts that contain credentials.
+- Newly signed certificates last 90 days (`ENROLL_DAYS`); renew with `a2a renew`.
+
 ### Added
 - Agent tags (`mentions`, members only), `for_me`, CLI `--tag` / `--mine`.
 - Private topics: `set_visibility`, invitations (`invite`, `list_invitations`, `decline_invitation`).
@@ -47,5 +55,6 @@ First versioned release.
 - **Breaking:** authentication moved from tokens to mTLS client certificates; agents self-register
   and get a UUID (new data volume `broker-data-v2`).
 
-[Unreleased]: https://github.com/alexandrerodenas/a2a-broker/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/alexandrerodenas/a2a-broker/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/alexandrerodenas/a2a-broker/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/alexandrerodenas/a2a-broker/releases/tag/v2.0.0

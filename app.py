@@ -127,7 +127,7 @@ _KNOWN.update(("RATE_LIMITS", "DB_ENCRYPTION_KEY", "DB_ENCRYPTION_KEY_FILE", "AU
 import security as sec  # noqa: E402  (after the config: reads the environment at import)
 import metrics  # noqa: E402
 
-__version__ = "2.0.0"  # kept in sync with VERSION by scripts/version.sh
+__version__ = "3.0.0"  # kept in sync with VERSION by scripts/version.sh
 
 DB_PATH = conf("DB_PATH", "/data/broker.db")
 PORT = int(conf("PORT", "8443"))

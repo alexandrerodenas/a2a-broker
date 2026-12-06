@@ -8,7 +8,7 @@
 #   same file as the Python CLI).
 set -uo pipefail
 
-VERSION="2.0.0"  # kept in sync with VERSION by scripts/version.sh
+VERSION="3.0.0"  # kept in sync with VERSION by scripts/version.sh
 DEFAULT_URL="https://127.0.0.1:8443"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/a2a/config.json"
 
