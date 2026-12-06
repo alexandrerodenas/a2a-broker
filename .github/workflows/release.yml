@@ -1,0 +1,128 @@
+# Release on a version tag: git tag v2.0.0 && git push origin v2.0.0
+#  1. check   - tag == v$(cat VERSION), every embedded copy matches, CHANGELOG has the section
+#  2. image   - multi-arch image (amd64, arm64) -> ghcr.io/<owner>/a2a-broker, and Docker Hub
+#               <DOCKERHUB_USERNAME>/a2a-broker when the DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets exist
+#  3. release - GitHub Release with the CHANGELOG section as notes + CLI assets and SHA256SUMS
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        run: |
+          sh scripts/version.sh check "$GITHUB_REF_NAME"
+          v=$(sh scripts/version.sh)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          case "$v" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac >> "$GITHUB_OUTPUT"
+      - name: Smoke test the CLIs
+        run: |
+          test "$(python3 a2a_cli.py --version)" = "a2a ${{ steps.v.outputs.version }}"
+          test "$(bash a2a.sh --version)" = "a2a.sh ${{ steps.v.outputs.version }}"
+          python3 -m py_compile app.py a2a_cli.py
+
+  image:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - id: images
+        run: |
+          {
+            echo "list<<EOF"
+            echo "ghcr.io/${GITHUB_REPOSITORY}"
+            if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+              echo "docker.io/${DOCKERHUB_USERNAME}/a2a-broker"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set - pushing to GHCR only"
+          fi
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.list }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+          labels: |
+            org.opencontainers.image.title=a2a-broker
+            org.opencontainers.image.description=Topic-based A2A message broker with mTLS
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build notes and assets
+        run: |
+          mkdir dist
+          cp a2a_cli.py a2a.sh gen-certs.sh dist/
+          (cd skill && zip -qr ../dist/a2a-broker-cli-skill.zip a2a-broker-cli)
+          (cd dist && sha256sum * > SHA256SUMS)
+          {
+            sh scripts/changelog-section.sh "$VERSION"
+            echo
+            echo "### Docker image"
+            echo '```'
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY}:${VERSION}"
+            if [ -n "$DOCKERHUB_USERNAME" ]; then echo "docker pull ${DOCKERHUB_USERNAME}/a2a-broker:${VERSION}"; fi
+            echo '```'
+          } > notes.md
+          cat notes.md
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=""
+          if [ "${{ needs.check.outputs.prerelease }}" = "true" ]; then flags="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag $flags
