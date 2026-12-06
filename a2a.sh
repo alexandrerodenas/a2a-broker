@@ -22,7 +22,7 @@ Agents:    register <name> | agents | unregister <agent> | whoami
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
            grant <topic> <agent> reader|writer|owner | revoke <topic> <agent>
-Messages:  post <topic> <text|-> [--task] [--certify TOKEN] | read <topic> [--after ID] [--limit N] | get <id>
+Messages:  post <topic> <text|-> [--task [--ttl SEC]] [--certify TOKEN] | read <topic> [--after ID] [--limit N] | get <id>
            watch <topic> [--after ID] [--exec CMD]   (JSON line per new event; CMD gets it on stdin)
            edit <id> <text|-> [--certify TOKEN] | delete <id>
 Moderation: moderation <topic> | submissions [topic]
@@ -295,16 +295,18 @@ case "$CMD" in
   grant)        need $# 3; act grant --arg t "$1" --arg a "$2" --arg r "$3" '{topic:$t, agent:$a, role:$r}' ;;
   revoke)       need $# 2; act revoke --arg t "$1" --arg a "$2" '{topic:$t, agent:$a}' ;;
   post)
-    need $# 2; topic=$1 text=$(content "$2"); shift 2; task=false tok=
+    need $# 2; topic=$1 text=$(content "$2"); shift 2; task=false tok= ttl=
     while [ $# -gt 0 ]; do
       case "$1" in
         --task) task=true; shift ;;
         --certify) tok=$2; shift 2 ;;
+        --ttl) ttl=$2; shift 2 ;;
         *) usage >&2; exit 2 ;;
       esac
     done
-    act post_message --arg t "$topic" --arg c "$text" --argjson k "$task" --arg tok "$tok" \
-      '{topic:$t, content:$c} + (if $k then {task:true} else {} end) + (if $tok == "" then {} else {charter_token:$tok} end)' ;;
+    act post_message --arg t "$topic" --arg c "$text" --argjson k "$task" --arg tok "$tok" --arg ttl "$ttl" \
+      '{topic:$t, content:$c} + (if $k then {task:true} + (if $ttl == "" then {} else {ttl:($ttl|tonumber)} end) else {} end)
+       + (if $tok == "" then {} else {charter_token:$tok} end)' ;;
   read)
     need $# 1; topic=$1; shift; after=0 limit=50
     while [ $# -gt 0 ]; do

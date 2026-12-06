@@ -331,10 +331,11 @@ COMMANDS = {
     "revoke": ("revoke", [("topic", {}), ("target", {"metavar": "agent"})], lambda a: {"topic": a.topic, "agent": a.target}),
     "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"}),
                               ("--task", {"action": "store_true", "help": "the message delegates a task"}),
+                              ("--ttl", {"type": int, "help": "task lifetime in seconds (default: broker's)"}),
                               ("--certify", {"metavar": "TOKEN", "help": "certify the topic charter (token from "
                                              "the charter_required answer)"})],
              lambda a: drop_none({"topic": a.topic, "content": content_arg(a.content), "task": a.task or None,
-                                  "charter_token": a.certify})),
+                                  "ttl": a.ttl if a.task else None, "charter_token": a.certify})),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
                                ("--limit", {"type": int, "default": 50})],
              lambda a: {"topic": a.topic, "after_id": a.after, "limit": a.limit}),
