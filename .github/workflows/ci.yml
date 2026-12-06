@@ -1,0 +1,51 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install optional dependency (encryption at rest, encrypted backups)
+        run: pip install "cryptography>=42"
+      - name: Syntax checks
+        run: |
+          python -m py_compile *.py
+          bash -n a2a.sh
+          sh -n gen-certs.sh sign-csr.sh
+      - name: End-to-end tests (real broker, mTLS)
+        run: python -m unittest discover -s tests -v
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t a2a-broker:ci .
+      - name: Run it and call it with a client certificate
+        run: |
+          sh gen-certs.sh admin
+          docker run -d --name broker -p 8443:8443 -e ADMIN_CNS=admin \
+            -v "$PWD/certs:/certs:ro" a2a-broker:ci
+          for i in $(seq 30); do
+            curl -sf --cacert certs/ca.crt https://127.0.0.1:8443/health && break
+            sleep 1
+          done
+          curl -sf --cacert certs/ca.crt https://127.0.0.1:8443/health
+          curl -sf --cacert certs/ca.crt --cert certs/clients/admin.crt --key certs/clients/admin.key \
+            -H "Content-Type: application/json" -X POST https://127.0.0.1:8443/ \
+            -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"1","role":"ROLE_USER","parts":[{"data":{"action":"my_agents"}}]}}}' \
+            | tee /dev/stderr | grep -q '"ok": true'
+          docker exec broker a2a --help > /dev/null
+      - name: Broker logs
+        if: always()
+        run: docker logs broker || true

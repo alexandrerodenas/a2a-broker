@@ -37,8 +37,8 @@
   .meta { color: var(--muted); font-size: 12px; }
   .chip { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: var(--chip); color: var(--muted); white-space: nowrap; }
   .chip.owner { color: var(--accent); }
-  button.btn { font: inherit; font-size: 13px; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
-  button.btn:hover { border-color: var(--accent); }
+  button.btn, label.btn { font: inherit; font-size: 13px; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+  button.btn:hover, label.btn:hover { border-color: var(--accent); }
   button.danger { color: var(--danger); }
   button.danger:hover { border-color: var(--danger); }
   button.link { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 12px; padding: 2px 4px; }
@@ -71,7 +71,7 @@
 </header>
 <main>
   <aside>
-    <div class="tabs"><button id="tabTopics" class="active">Topics</button><button id="tabAgents">Agents</button><button id="tabReq">Requests <span class="chip owner" id="pendingCount" hidden></span></button></div>
+    <div class="tabs"><button id="tabTopics" class="active">Topics</button><button id="tabAgents">Agents</button><button id="tabReq">Requests <span class="chip owner" id="pendingCount" hidden></span></button><button id="tabAudit">Audit</button></div>
     <div id="paneTopics">
       <ul id="topicList"></ul>
       <h2>New topic</h2>
@@ -91,6 +91,12 @@
       <ul id="reqList"></ul>
       <h2>CA fingerprint (SHA-256)</h2>
       <p class="meta" id="caFp" style="padding:0 14px;word-break:break-all;font-family:monospace;font-size:11px"></p>
+    </div>
+    <div id="paneAudit" hidden>
+      <form class="box" id="auditSearch" style="padding-top:12px"><input name="q" placeholder="filter: action, actor, target…"></form>
+      <h2>Security</h2>
+      <ul id="secList"></ul>
+      <form class="box"><button class="btn" type="button" id="backupBtn">Back up the database now</button></form>
     </div>
   </aside>
   <section id="center"><div class="empty">Select a topic to see its conversation.</div></section>
@@ -157,6 +163,11 @@ function renderRequests() {
       el("div", {}, el("b", {}, r.name), " ", el("span", { class: "chip" + (r.status === "pending" ? " owner" : "") }, r.status)),
       el("div", { class: "meta", style: "font-family:monospace" }, "code " + r.code),
       el("div", { class: "meta" }, `${when(r.created_at)} · from ${r.requester}` + (r.note ? ` · ${r.note}` : ""))),
+    r.status === "pending" && state.security && !state.security.ca_key_online ? el("div", { style: "display:grid;gap:4px" },
+      el("button", { class: "btn", title: "sign it offline: sh sign-csr.sh <file>", onclick: () => downloadCsr(r) }, "CSR ⬇"),
+      el("label", { class: "btn", style: "text-align:center", title: "certificate signed offline" }, "Upload cert",
+        el("input", { type: "file", accept: ".crt,.pem", hidden: true, onchange: (e) => uploadCert(r, e.target) })),
+      el("button", { class: "btn danger", onclick: () => decide(r, false) }, "Reject")) :
     r.status === "pending" ? el("div", { style: "display:grid;gap:4px" },
       el("button", { class: "btn", onclick: () => decide(r, true) }, "Approve"),
       el("button", { class: "btn danger", onclick: () => decide(r, false) }, "Reject")) :
@@ -170,6 +181,43 @@ async function decide(r, approve) {
   const note = approve ? null : (prompt("Note for the requester (optional)") || null);
   await api(approve ? "approve_enrollment" : "reject_enrollment", { id: r.id, note });
 }
+async function downloadCsr(r) {
+  const d = await api("csr?id=" + encodeURIComponent(r.id));
+  const a = el("a", { href: URL.createObjectURL(new Blob([d.csr], { type: "application/pkcs10" })), download: r.name + ".csr" });
+  document.body.append(a); a.click(); a.remove();
+}
+async function uploadCert(r, input) {
+  const f = input.files[0]; input.value = "";
+  if (!f || !confirm(`Issue the uploaded certificate to "${r.name}" (code ${r.code})?`)) return;
+  await api("issue_enrollment", { id: r.id, cert: await f.text() });
+}
+let auditTimer;
+async function renderAudit() {
+  const q = $("#auditSearch").q.value.trim();
+  const d = await api("audit?limit=300" + (q ? "&q=" + encodeURIComponent(q) : ""));
+  const sec = state.security || {};
+  $("#secList").replaceChildren(...[
+    ["CA key on the broker", sec.ca_key_online ? "yes (online signing)" : "no (offline signing)"],
+    ["Messages encrypted at rest", sec.encryption_at_rest ? "yes" : "no"],
+    ["Automatic backups", sec.backups ? "yes" : "no (BACKUP_DIR)"],
+    ["Rate limits", sec.rate_limits ? "on" : "off"],
+    ["Agent card", sec.card_mode], ["Certificate lifetime", (sec.enroll_days || "?") + " days"],
+  ].map(([k, v]) => el("li", { class: "item", style: "cursor:default" }, el("span", { class: "grow" }, k), el("span", { class: "chip" }, v))));
+  $("#center").replaceChildren(el("div", { class: "topbar" }, el("h3", {}, "Audit log"),
+    el("span", { class: "meta" }, "who did what: certificates, agents, topics, roles, admin actions")),
+    el("div", { class: "msgs" }, d.audit.length ? el("table", {}, el("tbody", {}, ...d.audit.map((a) => el("tr", {},
+      el("td", { class: "meta", style: "white-space:nowrap" }, when(a.at)),
+      el("td", {}, el("b", {}, a.action)),
+      el("td", {}, a.actor || "", a.agent_name ? el("span", { class: "meta" }, " as " + a.agent_name) : null),
+      el("td", {}, a.target || ""),
+      el("td", { class: "meta", style: "word-break:break-all;font-family:monospace;font-size:11px" },
+        a.detail && a.detail !== "{}" ? a.detail : ""),
+      el("td", { class: "meta" }, a.ip || ""))))) : el("div", { class: "empty" }, "No audit entries.")));
+}
+$("#auditSearch").addEventListener("input", () => { clearTimeout(auditTimer); auditTimer = setTimeout(renderAudit, 250); });
+$("#auditSearch").addEventListener("submit", (e) => { e.preventDefault(); renderAudit(); });
+$("#backupBtn").addEventListener("click", async () => { const r = await api("backup", {}); showError("Backup written: " + r.backup); });
+const auditOpen = () => !$("#paneAudit").hidden;
 function renderOwnerSelect() {
   const s = $("#newTopic").owner, v = s.value;
   s.replaceChildren(el("option", { value: "" }, "no owner"),
@@ -180,7 +228,7 @@ const topic = () => state.topics.find((t) => t.name === current);
 
 function renderTopicHeader() {
   const t = topic(), c = $("#center");
-  if (!t) { c.replaceChildren(el("div", { class: "empty" }, "Select a topic to see its conversation.")); return; }
+  if (!t) { if (!auditOpen()) c.replaceChildren(el("div", { class: "empty" }, "Select a topic to see its conversation.")); return; }
   let bar = c.querySelector(".topbar");
   const fresh = el("div", { class: "topbar" },
     el("div", { class: "grow", style: "white-space:normal" },
@@ -222,6 +270,7 @@ function renderMembers() {
     el("h2", {}, "Add member"), add);
 }
 async function select(name) {
+  if (auditOpen()) $("#tabTopics").click();
   current = name; renderTopics(); renderTopicHeader(); renderMembers();
   messages = (await api("messages?topic=" + encodeURIComponent(name))).messages;
   renderMessages(); scrollDown();
@@ -243,10 +292,13 @@ $("#newTopic").addEventListener("submit", async (e) => {
     default_role: f.default_role.value, public: !f.private.checked });
   const name = f.name.value.trim(); f.reset(); await loadState(); select(name);
 });
-const TABS = [["#tabTopics", "#paneTopics"], ["#tabAgents", "#paneAgents"], ["#tabReq", "#paneReq"]];
+const TABS = [["#tabTopics", "#paneTopics"], ["#tabAgents", "#paneAgents"], ["#tabReq", "#paneReq"], ["#tabAudit", "#paneAudit"]];
 for (const [tab, pane] of TABS) {
   $(tab).addEventListener("click", () => {
+    const wasAudit = auditOpen();
     for (const [t, p] of TABS) { $(t).classList.toggle("active", t === tab); $(p).hidden = p !== pane; }
+    if (pane === "#paneAudit") { current = null; renderTopics(); renderMembers(); renderAudit(); }
+    else if (wasAudit) renderTopicHeader();
   });
 }
 
@@ -271,6 +323,7 @@ function connect() {
         messages = messages.filter((m) => m.id !== ev.id); $("#m" + ev.id)?.remove();
       }
     }
+    if (ev.event === "audit_logged") { if (auditOpen()) { clearTimeout(auditTimer); auditTimer = setTimeout(renderAudit, 300); } return; }
     refreshSoon();
   };
 }
