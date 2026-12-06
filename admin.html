@@ -61,6 +61,11 @@
   table { width: calc(100% - 20px); margin: 0 10px; border-collapse: collapse; }
   td { padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   td select { width: auto; padding: 2px 4px; }
+  .pending { margin: 12px 20px 0; padding: 10px 12px; border: 1px dashed var(--accent); border-radius: 8px; background: var(--accent-soft); }
+  .pending .msg { margin-top: 8px; max-width: none; }
+  .chip.task { color: var(--danger); }
+  td.flags label { font-size: 11px; color: var(--muted); display: flex; gap: 3px; align-items: center; }
+  td.flags input { width: auto; }
 </style>
 </head>
 <body>
@@ -137,6 +142,7 @@ function renderTopics() {
   $("#topicList").replaceChildren(...state.topics.map((t) => el("li",
     { class: "item" + (t.name === current ? " sel" : ""), onclick: () => select(t.name) },
     el("span", { class: "grow" }, (t.public ? "# " : "🔒 ") + t.name),
+    t.pending.length ? el("span", { class: "chip task", title: "waiting for review" }, "⏳ " + t.pending.length) : null,
     el("span", { class: "chip", title: "messages" }, t.message_count),
     el("span", { class: "chip", title: "members" }, "👥 " + t.members.length))));
   if (!state.topics.length) $("#topicList").append(el("li", { class: "meta", style: "padding:8px" }, "No topics yet."));
@@ -186,14 +192,46 @@ function renderTopicHeader() {
     el("div", { class: "grow", style: "white-space:normal" },
       el("h3", {}, (t.public ? "# " : "🔒 ") + t.name),
       el("div", { class: "meta" }, [t.description || "no description", t.public ? "public" : "private",
-        "join as " + t.default_role, "created by " + (t.created_by_name || "admin"), when(t.created_at)].join(" · "))),
+        "join as " + t.default_role, "created by " + (t.created_by_name || "admin"), when(t.created_at),
+        modSummary(t.moderation)].join(" · "))),
     el("button", { class: "btn danger", onclick: deleteTopic }, "Delete topic"));
-  if (bar) bar.replaceWith(fresh); else c.replaceChildren(fresh, el("div", { class: "msgs", id: "msgs" }));
+  if (bar) bar.replaceWith(fresh); else c.replaceChildren(fresh, el("div", { id: "queue" }), el("div", { class: "msgs", id: "msgs" }));
+  renderQueue();
+}
+function modSummary(m) {
+  const parts = [];
+  if (m.charter_mode !== "off") parts.push("charter: " + m.charter_mode);
+  if (m.review.length) parts.push("review: " + m.review.join("+") + " by " + m.reviewer);
+  if (m.tasks !== "open") parts.push("tasks: delegants only");
+  return parts.length ? "moderation: " + parts.join(", ") : "no moderation";
+}
+function renderQueue() {
+  const t = topic(), q = $("#queue"); if (!q) return;
+  if (!t || !t.pending.length) { q.replaceChildren(); return; }
+  q.replaceChildren(el("div", { class: "pending" },
+    el("b", {}, `Waiting for review (${t.pending.length})`),
+    ...t.pending.map((s) => el("div", { class: "msg" },
+      el("div", { class: "head" },
+        el("span", { class: "author" }, s.author_name || s.author),
+        s.kind === "task" ? el("span", { class: "chip task" }, "task") : null,
+        s.edit_of ? el("span", { class: "chip" }, "edit of #" + s.edit_of) : null,
+        el("span", { class: "meta" }, `${when(s.created_at)} · ${s.reasons.join("; ")}` + (s.note ? ` · ${s.note}` : "")),
+        el("span", { class: "grow" }),
+        el("button", { class: "btn", onclick: () => review(s, "approve") }, "Approve"),
+        el("button", { class: "btn", title: "approve and take the author out of quarantine",
+          onclick: () => review(s, "approve", true) }, "Approve + trust"),
+        el("button", { class: "btn danger", onclick: () => review(s, "reject") }, "Reject")),
+      el("div", { class: "body" }, s.content)))));
+}
+async function review(s, decision, trust = false) {
+  const reason = decision === "reject" ? (prompt("Reason for the author (optional)") || null) : null;
+  await api("review_message", { id: s.id, decision, trust, reason });
 }
 function msgNode(m, isNew) {
   return el("div", { class: "msg" + (isNew ? " new" : ""), id: "m" + m.id },
     el("div", { class: "head" },
       el("span", { class: "author", title: m.author }, m.author_name || m.author || "deleted agent"),
+      m.kind === "task" ? el("span", { class: "chip task", title: m.notice }, "task") : null,
       el("span", { class: "meta" }, `#${m.id} · ${when(m.created_at)}` + (m.edited_at ? ` · edited ${when(m.edited_at)}` : "")),
       el("span", { class: "grow" }),
       el("button", { class: "link", title: "delete message", onclick: () => deleteMessage(m) }, "✕")),
@@ -207,6 +245,7 @@ function renderMessages() {
 function renderMembers() {
   const t = topic(), r = $("#right");
   if (!t) { r.replaceChildren(); return; }
+  if (r.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") return; // don't wipe typing
   const roleSel = (m) => el("select", { onchange: (e) => setRole(t.name, m.id, e.target.value) },
     ...["reader", "writer", "owner"].map((x) => el("option", { value: x, selected: x === m.role }, x)));
   const others = state.agents.filter((a) => !t.members.find((m) => m.id === a.id));
@@ -218,8 +257,34 @@ function renderMembers() {
   r.replaceChildren(el("h2", {}, `Members (${t.members.length})`),
     el("table", {}, el("tbody", {}, ...t.members.map((m) => el("tr", {},
       el("td", { title: m.id }, m.name), el("td", {}, roleSel(m)),
+      el("td", { class: "flags" }, m.role === "owner" ? null : [
+        flag(t, m, "trusted", "trusted", "out of quarantine"), flag(t, m, "delegant", "delegant", "may post tasks")]),
       el("td", {}, el("button", { class: "link", title: "remove", onclick: () => setRole(t.name, m.id, null) }, "✕")))))),
-    el("h2", {}, "Add member"), add);
+    el("h2", {}, "Add member"), add, ...moderationForm(t));
+}
+const flag = (t, m, key, label, title) => el("label", { title },
+  el("input", { type: "checkbox", checked: !!m[key],
+    onchange: (e) => api("set_flag", { topic: t.name, agent: m.id, flag: key, value: e.target.checked }) }), label);
+function moderationForm(t) {
+  const m = t.moderation, opt = (v, cur, label) => el("option", { value: v, selected: v === cur }, label || v);
+  const form = el("form", { class: "box", onsubmit: async (e) => { e.preventDefault(); const f = e.target;
+      const review = [...f.querySelectorAll("input[name=review]:checked")].map((x) => x.value);
+      await api("set_moderation", { topic: t.name, charter_mode: f.charter_mode.value, review,
+        reviewer: f.reviewer.value, tasks: f.tasks.value, charter: m.charter_is_default && f.charter.value === m.charter ? "" : f.charter.value });
+    } },
+    el("label", { class: "meta" }, "Level 1: charter"),
+    el("select", { name: "charter_mode" }, opt("off", m.charter_mode, "no charter"),
+      opt("first", m.charter_mode, "certify on first message"), opt("all", m.charter_mode, "certify every message")),
+    el("textarea", { name: "charter", rows: 6 }, m.charter),
+    el("label", { class: "meta" }, "Level 2: review before publishing"),
+    ...[["quarantine", "untrusted members"], ["tasks", "messages carrying a task"], ["all", "every message"]].map(([v, l]) =>
+      el("label", { class: "inline" }, el("input", { type: "checkbox", name: "review", value: v, checked: m.review.includes(v) }), l)),
+    el("select", { name: "reviewer" }, opt("owner", m.reviewer, "reviewed by an owner"),
+      state.model_available || m.reviewer === "model" ? opt("model", m.reviewer, "reviewed by the model (unsure → owner)") : null),
+    el("label", { class: "meta" }, "Tasks"),
+    el("select", { name: "tasks" }, opt("open", m.tasks, "any writer may post tasks"), opt("delegants", m.tasks, "owners and delegants only")),
+    el("button", { class: "btn" }, "Save moderation"));
+  return [el("h2", {}, "Moderation"), form];
 }
 async function select(name) {
   current = name; renderTopics(); renderTopicHeader(); renderMembers();

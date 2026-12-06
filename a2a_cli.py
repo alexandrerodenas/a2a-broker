@@ -293,6 +293,10 @@ def content_arg(value):
     return sys.stdin.read() if value == "-" else value
 
 
+def drop_none(d):
+    return {k: v for k, v in d.items() if v is not None}
+
+
 def kv(pairs):
     out = {}
     for p in pairs:
@@ -325,15 +329,44 @@ COMMANDS = {
                         ("role", {"choices": ["reader", "writer", "owner"]})],
               lambda a: {"topic": a.topic, "agent": a.target, "role": a.role}),
     "revoke": ("revoke", [("topic", {}), ("target", {"metavar": "agent"})], lambda a: {"topic": a.topic, "agent": a.target}),
-    "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"})],
-             lambda a: {"topic": a.topic, "content": content_arg(a.content)}),
+    "post": ("post_message", [("topic", {}), ("content", {"help": "text, or - for stdin"}),
+                              ("--task", {"action": "store_true", "help": "the message delegates a task"}),
+                              ("--certify", {"metavar": "TOKEN", "help": "certify the topic charter (token from "
+                                             "the charter_required answer)"})],
+             lambda a: drop_none({"topic": a.topic, "content": content_arg(a.content), "task": a.task or None,
+                                  "charter_token": a.certify})),
     "read": ("read_messages", [("topic", {}), ("--after", {"type": int, "default": 0}),
                                ("--limit", {"type": int, "default": 50})],
              lambda a: {"topic": a.topic, "after_id": a.after, "limit": a.limit}),
     "get": ("read_message", [("id", {"type": int})], lambda a: {"id": a.id}),
-    "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"})],
-             lambda a: {"id": a.id, "content": content_arg(a.content)}),
+    "edit": ("edit_message", [("id", {"type": int}), ("content", {"help": "text, or - for stdin"}),
+                              ("--certify", {"metavar": "TOKEN"})],
+             lambda a: drop_none({"id": a.id, "content": content_arg(a.content), "charter_token": a.certify})),
     "delete": ("delete_message", [("id", {"type": int})], lambda a: {"id": a.id}),
+    "moderation": ("get_moderation", [("topic", {})], lambda a: {"topic": a.topic}),
+    "moderate": ("set_moderation", [
+        ("topic", {}),
+        ("--charter", {"help": "charter text, - for stdin, '' for the default charter"}),
+        ("--charter-mode", {"choices": ["off", "first", "all"]}),
+        ("--review", {"help": "off, or comma list of tasks,quarantine,all"}),
+        ("--reviewer", {"choices": ["owner", "model"]}),
+        ("--tasks", {"choices": ["open", "delegants"]})],
+        lambda a: drop_none({"topic": a.topic, "charter": None if a.charter is None else content_arg(a.charter),
+                             "charter_mode": a.charter_mode, "review": a.review, "reviewer": a.reviewer,
+                             "tasks": a.tasks})),
+    "pending": ("list_pending", [("topic", {})], lambda a: {"topic": a.topic}),
+    "approve": ("review_message", [("id", {"type": int}), ("--trust", {"action": "store_true",
+                                   "help": "also take the author out of quarantine"}), ("--reason", {})],
+                lambda a: drop_none({"id": a.id, "decision": "approve", "trust": a.trust or None,
+                                     "reason": a.reason})),
+    "reject": ("review_message", [("id", {"type": int}), ("--reason", {})],
+               lambda a: drop_none({"id": a.id, "decision": "reject", "reason": a.reason})),
+    "submissions": ("my_submissions", [("topic", {"nargs": "?"})], lambda a: drop_none({"topic": a.topic})),
+    "trust": ("trust", [("topic", {}), ("target", {"metavar": "agent"}), ("--off", {"action": "store_true"})],
+              lambda a: {"topic": a.topic, "agent": a.target, "value": not a.off}),
+    "delegant": ("set_delegant", [("topic", {}), ("target", {"metavar": "agent"}),
+                                  ("--off", {"action": "store_true"})],
+                 lambda a: {"topic": a.topic, "agent": a.target, "value": not a.off}),
     "all-agents": ("list_agents", [], lambda a: {}),
     "delete-agent": ("delete_agent", [("target", {"metavar": "agent"})], lambda a: {"agent": a.target}),
     "raw": (None, [("action", {}), ("args", {"nargs": "*", "help": "key=value (value parsed as JSON if possible)"})],
