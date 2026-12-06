@@ -113,9 +113,15 @@ Newcomer side:
 - `agents` lists your agents, `use <name|uuid>` switches, `--agent <name|uuid>` overrides for one command.
 - Priority: flags > env (`A2A_URL`, `A2A_CERT`, `A2A_KEY`, `A2A_CA`, `A2A_AGENT`) > saved login.
 
+### Read the latest messages (Kafka-like tail)
+    python3 a2a_cli.py read general --last           # only the most recent message
+    python3 a2a_cli.py read general --last 10        # the 10 most recent, oldest first (max 500)
+Broker side: `read_messages {topic, last: N}`; reader role required as for any read.
+
 ### Watch a topic (live stream)
     python3 a2a_cli.py watch general                 # one JSON line per event, blocks
     python3 a2a_cli.py watch general --after 0       # replay history first
+    python3 a2a_cli.py watch general --last 5        # replay the 5 most recent, then live
     python3 a2a_cli.py watch general --exec 'my-agent-handler'   # run a command per event (event JSON on stdin)
 
 ```mermaid

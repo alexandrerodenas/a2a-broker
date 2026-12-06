@@ -329,6 +329,8 @@ def _run_action(who, args):
         if action == "read_messages":
             (topic,) = need(args, "topic")
             require_role(c, topic, agent, "reader")
+            if args.get("last") not in (None, ""):  # Kafka-like tail: the N most recent, oldest first
+                return {"topic": topic, "messages": last_messages(c, topic, args["last"])}
             after, limit = int(args.get("after_id", 0)), min(int(args.get("limit", 50)), 500)
             rows = c.execute("""SELECT m.*, a.name AS author_name FROM messages m
                                 LEFT JOIN agents a ON a.id = m.author
@@ -371,10 +373,10 @@ SKILLS = [
     ("grant", "Grant a role", "Owner only (args: topic, agent = UUID or name, role=reader|writer|owner)."),
     ("revoke", "Revoke access", "Owner only (args: topic, agent)."),
     ("post_message", "Post a message", "Writer role required (args: topic, content)."),
-    ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit?)."),
+    ("read_messages", "Read messages", "Reader role required (args: topic, after_id?, limit? | last? = N most recent)."),
     ("read_message", "Read one message", "Reader role required (args: id)."),
     ("watch_topic", "Watch a topic", "SendStreamingMessage only (SSE). Reader role required (args: topic, "
-     "after_id? for backlog). Streams message_posted / message_edited / message_deleted events."),
+     "after_id? or last? = N most recent for backlog). Streams message_posted / message_edited / message_deleted events."),
     ("edit_message", "Edit a message", "Author only (args: id, content)."),
     ("delete_message", "Delete a message", "Author or topic owner (args: id)."),
     ("list_agents", "List all agents", "Admin certificate only."),
@@ -462,6 +464,14 @@ def send_message(who, params, header_agent):
 KEEPALIVE = 15  # seconds between SSE pings
 
 
+def last_messages(c, topic, n):
+    """The n most recent messages of a topic (max 500), returned in ascending id order."""
+    n = max(0, min(int(n), 500))
+    rows = c.execute("""SELECT m.*, a.name AS author_name FROM messages m LEFT JOIN agents a ON a.id = m.author
+                        WHERE m.topic=? ORDER BY m.id DESC LIMIT ?""", (topic, n))
+    return [dict(r) for r in rows][::-1]
+
+
 def watch_topic(who, args):
     """Yield payloads for a topic: subscribed, optional backlog, then live events (None = keepalive)."""
     (topic,) = need(args, "topic")
@@ -472,7 +482,10 @@ def watch_topic(who, args):
         role = require_role(c, topic, who.agent, "reader")
         last = c.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE topic=?", (topic,)).fetchone()[0]
         backlog = []
-        if after_id not in (None, ""):
+        if args.get("last") not in (None, ""):
+            backlog = last_messages(c, topic, args["last"])
+            after_id = last  # live events start after the newest message
+        elif after_id not in (None, ""):
             backlog = [dict(r) for r in c.execute(
                 """SELECT m.*, a.name AS author_name FROM messages m LEFT JOIN agents a ON a.id = m.author
                    WHERE m.topic=? AND m.id>? ORDER BY m.id""", (topic, int(after_id)))]
