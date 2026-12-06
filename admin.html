@@ -14,6 +14,7 @@
             --accent: #6b9cf0; --accent-soft: #23314a; --danger: #e06666; --ok: #4fbf7f; --chip: #262b32; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
   header { display: flex; align-items: center; gap: 12px; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
   header h1 { font-size: 15px; margin: 0; font-weight: 600; }
@@ -61,11 +62,63 @@
   table { width: calc(100% - 20px); margin: 0 10px; border-collapse: collapse; }
   td { padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   td select { width: auto; padding: 2px 4px; }
+
+  /* ---- dashboard ---- */
+  :root { --s1: #257de0; --s2: #f47230; --s3: #00b894; --grid: #e9ecf0; }
+  @media (prefers-color-scheme: dark) { :root { --s1: #338ced; --s2: #e76624; --s3: #00a888; --grid: #262b32; } }
+  .views { display: flex; gap: 2px; background: var(--chip); border-radius: 7px; padding: 2px; margin-left: 12px; }
+  .views button { border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 5px; cursor: pointer; }
+  .views button.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  #dash { height: calc(100vh - 47px); overflow: auto; padding: 16px 20px 40px; }
+  .dbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .dbar h3 { margin: 0; font-size: 17px; }
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; background: var(--panel); color: var(--muted); font: inherit; font-size: 13px; padding: 4px 11px; cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button.active { background: var(--accent-soft); color: var(--text); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+  .kpi .v { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .kpi .l { color: var(--muted); font-size: 12px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+  .card h4 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+  .card .sub { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .chart svg { display: block; width: 100%; height: 150px; overflow: visible; }
+  .chart text, #graph text { fill: var(--muted); font-size: 11px; }
+  .rank { width: 100%; margin: 0; border-collapse: collapse; font-size: 13px; }
+  .rank td { padding: 4px 4px; border-bottom: 1px solid var(--line); }
+  .rank td.n { text-align: right; font-variant-numeric: tabular-nums; width: 48px; }
+  .rank .barcell { width: 40%; }
+  .rank .bar { height: 8px; border-radius: 0 4px 4px 0; background: var(--s1); min-width: 2px; }
+  .rank tr.click { cursor: pointer; }
+  .rank tr.click:hover td { background: var(--chip); }
+  .tip { position: fixed; pointer-events: none; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12); display: none; z-index: 10; white-space: nowrap; }
+  .tip b { font-variant-numeric: tabular-nums; }
+  #graphWrap { position: relative; height: 520px; border-radius: 6px; background: var(--bg); overflow: hidden; }
+  #graph { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #graph .edge { stroke: var(--muted); stroke-opacity: .35; }
+  #graph .edge.member { stroke-dasharray: 3 3; }
+  #graph .node { stroke: var(--panel); stroke-width: 2; cursor: pointer; }
+  #graph .agent { fill: var(--s1); }
+  #graph .topic { fill: var(--s2); }
+  #graph .lbl { fill: var(--text); font-size: 11px; pointer-events: none; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; }
+  #graph.focus .edge:not(.hi) { stroke-opacity: .06; }
+  #graph.focus g.n:not(.hi) { opacity: .2; }
+  #graph .edge.hi { stroke: var(--accent); stroke-opacity: .9; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 12px; align-items: center; }
+  .legend i { display: inline-block; width: 10px; height: 10px; margin-right: 5px; vertical-align: -1px; }
+  .legend .sw-agent { background: var(--s1); border-radius: 50%; }
+  .legend .sw-topic { background: var(--s2); border-radius: 2px; }
+  .legend .sw-edge { width: 18px; height: 0; border-top: 2px solid var(--muted); }
+  .legend .sw-member { width: 18px; height: 0; border-top: 2px dashed var(--muted); }
 </style>
 </head>
 <body>
 <header>
   <h1>A2A Broker · Admin</h1>
+  <div class="views"><button id="viewConv" class="active">Conversations</button><button id="viewDash">Dashboard</button></div>
   <span class="stats" id="stats"></span>
   <span class="live"><span class="dot" id="dot"></span><span id="liveText">connecting…</span></span>
 </header>
@@ -96,6 +149,35 @@
   <section id="center"><div class="empty">Select a topic to see its conversation.</div></section>
   <aside class="right" id="right"></aside>
 </main>
+<section id="dash" hidden>
+  <div class="dbar">
+    <h3>Activity</h3>
+    <div class="seg" id="period"><button data-d="1">24 h</button><button data-d="7">7 days</button><button data-d="30" class="active">30 days</button><button data-d="90">90 days</button></div>
+    <span class="meta" id="dashUpdated"></span>
+  </div>
+  <div class="kpis" id="kpis"></div>
+  <div class="grid3">
+    <div class="card chart"><h4>Messages</h4><div class="sub" id="subMsg"></div><div id="chMsg"></div></div>
+    <div class="card chart"><h4>Active agents</h4><div class="sub" id="subAct">distinct authors</div><div id="chAct"></div></div>
+    <div class="card chart"><h4>Topics created</h4><div class="sub" id="subTop"></div><div id="chTop"></div></div>
+  </div>
+  <div class="grid3">
+    <div class="card"><h4>Most active agents</h4><div class="sub">messages posted in the period</div><div id="rkActive"></div></div>
+    <div class="card"><h4>Most solicited agents</h4><div class="sub">@mentions by other agents in the period</div><div id="rkSolicited"></div></div>
+    <div class="card"><h4>Busiest topics</h4><div class="sub">messages in the period · click to open</div><div id="rkTopics"></div></div>
+  </div>
+  <div class="card">
+    <div class="dbar" style="margin-bottom:8px;flex-wrap:wrap">
+      <div><h4>Network</h4><div class="sub" style="margin:0">Topics and the agents taking part (all time). Size = messages. Drag nodes, scroll to zoom, hover to focus, click a topic to open it.</div></div>
+      <span class="grow"></span>
+      <div class="legend"><span><i class="sw-agent"></i>agent</span><span><i class="sw-topic"></i>topic</span>
+        <span><i class="sw-edge"></i>posted (width = messages)</span><span><i class="sw-member"></i>member, no message</span></div>
+      <button class="btn" id="graphReset">Re-layout</button>
+    </div>
+    <div id="graphWrap"><svg id="graph"></svg></div>
+  </div>
+</section>
+<div class="tip" id="tip"></div>
 <div class="err" id="err"></div>
 <script>
 const $ = (s) => document.querySelector(s);
@@ -271,9 +353,302 @@ function connect() {
         messages = messages.filter((m) => m.id !== ev.id); $("#m" + ev.id)?.remove();
       }
     }
-    refreshSoon();
+    refreshSoon(); refreshDash();
   };
 }
+// ---------------------------------------------------------------- dashboard (metrics + network)
+const NS = "http://www.w3.org/2000/svg";
+const sv = (tag, attrs = {}, ...kids) => {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined) e.append(k.nodeType ? k : String(k));
+  return e;
+};
+let view = "conv", period = 30, metrics = null, dashTimer;
+const fmt = (n) => Number(n || 0).toLocaleString();
+const tip = $("#tip");
+function showTip(ev, ...kids) {
+  tip.replaceChildren(...kids); tip.style.display = "block";
+  const x = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8);
+  const y = ev.clientY + 14 + tip.offsetHeight > innerHeight ? ev.clientY - tip.offsetHeight - 10 : ev.clientY + 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+const hideTip = () => (tip.style.display = "none");
+const tipLine = (label, value) => el("div", {}, label + " ", el("b", {}, value));
+
+function bucketDate(b) { return new Date(metrics.bucket === "hour" ? b + ":00:00Z" : b + "T00:00:00Z"); }
+function bucketLabel(b, long) {
+  const d = bucketDate(b);
+  if (metrics.bucket === "hour") return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + (long ? " – " + d.toLocaleDateString() : "");
+  return d.toLocaleDateString([], long ? { weekday: "short", day: "numeric", month: "short" } : { day: "numeric", month: "short" });
+}
+function niceMax(m) {
+  if (m <= 4) return Math.max(m, 1) <= 2 ? 2 : 4;
+  const p = 10 ** Math.floor(Math.log10(m)), f = m / p;
+  return (f <= 2 ? 2 : f <= 4 ? 4 : f <= 5 ? 5 : 10) * p;
+}
+// One measure per chart (no dual axis). kind: "bar" | "line"
+function chart(box, values, color, unit, kind = "bar") {
+  const W = Math.max(box.clientWidth, 240), H = 150, L = 30, R = 6, T = 8, B = 20;
+  const pw = W - L - R, ph = H - T - B, n = values.length, max = niceMax(Math.max(...values, 0));
+  const bw = pw / n, y = (v) => T + ph - (v / max) * ph, svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" });
+  for (const t of [0, max / 2, max]) {
+    svg.append(sv("line", { x1: L, x2: W - R, y1: y(t), y2: y(t), stroke: "var(--grid)", "stroke-width": 1 }),
+      sv("text", { x: L - 6, y: y(t) + 4, "text-anchor": "end" }, fmt(t)));
+  }
+  const ticks = [0, Math.floor((n - 1) / 2), n - 1];
+  for (const i of new Set(ticks)) {
+    svg.append(sv("text", { x: L + bw * i + bw / 2, y: H - 4, "text-anchor": i === 0 ? "start" : i === n - 1 ? "end" : "middle" },
+      bucketLabel(metrics.buckets[i])));
+  }
+  const marks = [];
+  if (kind === "bar") {
+    const w = Math.max(1, bw - 2);
+    values.forEach((v, i) => {
+      const x = L + bw * i + (bw - w) / 2, h = (v / max) * ph, top = T + ph - h, r = Math.min(4, w / 2, h);
+      const d = h <= 0 ? "" : `M${x},${T + ph}V${top + r}Q${x},${top} ${x + r},${top}H${x + w - r}Q${x + w},${top} ${x + w},${top + r}V${T + ph}Z`;
+      const m = sv("path", { d, fill: color }); marks.push(m); svg.append(m);
+    });
+  } else {
+    const pts = values.map((v, i) => `${L + bw * i + bw / 2},${y(v)}`);
+    svg.append(sv("polyline", { points: pts.join(" "), fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" }));
+  }
+  const cross = sv("line", { y1: T, y2: T + ph, stroke: "var(--muted)", "stroke-width": 1, visibility: "hidden" });
+  const dot = sv("circle", { r: 4, fill: color, stroke: "var(--panel)", "stroke-width": 2, visibility: "hidden" });
+  svg.append(cross, dot);
+  values.forEach((v, i) => {
+    const cx = L + bw * i + bw / 2;
+    svg.append(sv("rect", { x: L + bw * i, y: T, width: bw, height: ph, fill: "transparent",
+      onmousemove: (ev) => {
+        marks.forEach((m, j) => m.setAttribute("opacity", j === i ? 1 : .45));
+        if (kind === "line") { cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+          dot.setAttribute("cx", cx); dot.setAttribute("cy", y(v)); dot.setAttribute("visibility", "visible"); }
+        showTip(ev, el("div", { class: "meta" }, bucketLabel(metrics.buckets[i], true)), tipLine("", `${fmt(v)} ${unit}`));
+      },
+      onmouseleave: () => { marks.forEach((m) => m.removeAttribute("opacity")); cross.setAttribute("visibility", "hidden");
+        dot.setAttribute("visibility", "hidden"); hideTip(); } }));
+  });
+  box.replaceChildren(svg);
+}
+function ranking(box, rows, color) {
+  rows = rows.filter((r) => r.n > 0).slice(0, 8);
+  if (!rows.length) return box.replaceChildren(el("div", { class: "meta", style: "padding:10px 0" }, "No activity in the period."));
+  const max = rows[0].n;
+  box.replaceChildren(el("table", { class: "rank" }, el("tbody", {}, ...rows.map((r) =>
+    el("tr", { class: r.onclick ? "click" : "", onclick: r.onclick, title: r.title || "" },
+      el("td", { class: "grow", style: "max-width:0" }, r.label),
+      el("td", { class: "barcell" }, el("div", { class: "bar", style: `width:${(100 * r.n / max).toFixed(1)}%;background:${color}` })),
+      el("td", { class: "n" }, fmt(r.n)))))));
+}
+function kpi(label, value, sub) {
+  return el("div", { class: "kpi" }, el("div", { class: "v" }, value), el("div", { class: "l" }, label),
+    sub ? el("div", { class: "meta" }, sub) : null);
+}
+const periodName = () => ({ 1: "last 24 h", 7: "last 7 days", 30: "last 30 days", 90: "last 90 days" })[period];
+
+async function loadDash() {
+  metrics = await api("metrics?days=" + period);
+  const t = metrics.totals, s = metrics.series, p = periodName();
+  $("#kpis").replaceChildren(
+    kpi("messages · " + p, fmt(t.period_messages), `${fmt(t.messages)} all time`),
+    kpi("topics created · " + p, fmt(t.period_topics), `${fmt(t.topics)} topics in total`),
+    kpi("active agents · " + p, fmt(t.period_active_agents), `of ${fmt(t.agents)} registered`),
+    kpi("active topics · " + p, fmt(t.period_active_topics), `of ${fmt(t.topics)}`),
+    kpi("memberships", fmt(t.memberships), t.topics ? `${(t.memberships / t.topics).toFixed(1)} agents per topic` : ""));
+  const per = metrics.bucket === "hour" ? "per hour" : "per day";
+  $("#subMsg").textContent = `${per} · ${fmt(t.period_messages)} in total`;
+  $("#subAct").textContent = `distinct authors ${per}`;
+  $("#subTop").textContent = `${per} · ${fmt(t.period_topics)} in total`;
+  chart($("#chMsg"), s.messages, "var(--s1)", "messages");
+  chart($("#chAct"), s.active_agents, "var(--s3)", "active agents", "line");
+  chart($("#chTop"), s.topics_created, "var(--s2)", "topics created");
+  const agentRow = (a, n, extra) => ({ label: a.name, n, title: `${a.topics} topics · ${fmt(a.messages)} msgs all time${extra}` });
+  ranking($("#rkActive"), [...metrics.agents].sort((a, b) => b.period_messages - a.period_messages)
+    .map((a) => agentRow(a, a.period_messages, ` · active in ${a.topics_active} topics`)), "var(--s1)");
+  ranking($("#rkSolicited"), [...metrics.agents].sort((a, b) => b.mentions - a.mentions)
+    .map((a) => agentRow(a, a.mentions, "")), "var(--s1)");
+  ranking($("#rkTopics"), [...metrics.topics].sort((a, b) => b.period_messages - a.period_messages)
+    .map((x) => ({ label: (x.public ? "# " : "🔒 ") + x.name, n: x.period_messages,
+      title: `${x.members} members · ${x.authors} authors · ${fmt(x.messages)} msgs all time`,
+      onclick: () => openTopic(x.name) })), "var(--s2)");
+  $("#dashUpdated").textContent = "updated " + new Date().toLocaleTimeString();
+  graph.update(metrics);
+}
+function openTopic(name) { setView("conv"); select(name); }
+
+// Force-directed network (no library: the admin page CSP allows inline scripts only)
+const graph = (() => {
+  const svgEl = $("#graph"), vp = sv("g"), gEdges = sv("g"), gNodes = sv("g");
+  vp.append(gEdges, gNodes); svgEl.append(vp);
+  let nodes = [], edges = [], byId = new Map(), pos = new Map(), alpha = 0, raf = 0, data = null;
+  const zoom = { k: 1, x: 0, y: 0 };
+  const size = () => [svgEl.clientWidth || 800, svgEl.clientHeight || 520];
+  const radius = (m) => Math.min(24, 6 + 2.2 * Math.sqrt(m));
+  const applyView = () => vp.setAttribute("transform", `translate(${zoom.x},${zoom.y}) scale(${zoom.k})`);
+
+  function update(m) {
+    data = m;
+    const [W, H] = size();
+    const sig = JSON.stringify([m.graph.agents.map((a) => [a.id, a.messages]), m.graph.topics.map((t) => [t.name, t.messages]),
+      m.graph.edges.map((e) => [e.topic, e.agent, e.role, e.messages])]);
+    if (sig === update.sig) return; update.sig = sig;
+    const agentInfo = new Map(m.agents.map((a) => [a.id, a])), topicInfo = new Map(m.topics.map((t) => [t.name, t]));
+    nodes = [
+      ...m.graph.topics.map((t) => ({ id: "t:" + t.name, kind: "topic", name: t.name, messages: t.messages, info: topicInfo.get(t.name) })),
+      ...m.graph.agents.map((a) => ({ id: "a:" + a.id, kind: "agent", name: a.name, messages: a.messages, info: agentInfo.get(a.id) })),
+    ];
+    byId = new Map(nodes.map((n) => [n.id, n]));
+    for (const n of nodes) {
+      const p = pos.get(n.id);
+      const spread = n.kind === "topic" ? 0.25 : 0.4;
+      Object.assign(n, p || { x: W / 2 + (Math.random() - .5) * W * spread, y: H / 2 + (Math.random() - .5) * H * spread, vx: 0, vy: 0 });
+      n.r = radius(n.messages); n.nb = new Set();
+    }
+    edges = m.graph.edges.map((e) => ({ s: byId.get("t:" + e.topic), t: byId.get("a:" + e.agent), ...e })).filter((e) => e.s && e.t);
+    for (const e of edges) { e.s.nb.add(e.t.id); e.t.nb.add(e.s.id); }
+    draw(); kick(pos.size ? .4 : 1);
+  }
+  function draw() {
+    const many = nodes.length > 70;
+    gEdges.replaceChildren(...edges.map((e) => (e.el = sv("line", {
+      class: "edge" + (e.messages ? "" : " member"), "stroke-width": e.messages ? 1 + Math.log2(1 + e.messages) : 1.2 }))));
+    gNodes.replaceChildren(...nodes.map((n) => {
+      const shape = n.kind === "topic"
+        ? sv("rect", { class: "node topic", x: -n.r, y: -n.r, width: 2 * n.r, height: 2 * n.r, rx: 3 })
+        : sv("circle", { class: "node agent", r: n.r });
+      const label = !many || n.r > 12 || n.kind === "topic"
+        ? sv("text", { class: "lbl", y: n.r + 12, "text-anchor": "middle" }, n.name) : null;
+      n.el = sv("g", { class: "n" }, shape, label);
+      n.el.addEventListener("pointerdown", (ev) => startDrag(ev, n));
+      n.el.addEventListener("mousemove", (ev) => hover(ev, n));
+      n.el.addEventListener("mouseleave", unhover);
+      return n.el;
+    }));
+    if (!nodes.length) gNodes.append(sv("text", { x: size()[0] / 2, y: size()[1] / 2, "text-anchor": "middle" }, "No topics or agents yet."));
+    paint();
+  }
+  function paint() {
+    for (const e of edges) { e.el.setAttribute("x1", e.s.x); e.el.setAttribute("y1", e.s.y); e.el.setAttribute("x2", e.t.x); e.el.setAttribute("y2", e.t.y); }
+    for (const n of nodes) n.el.setAttribute("transform", `translate(${n.x.toFixed(1)},${n.y.toFixed(1)})`);
+  }
+  function tick() {
+    const [W, H] = size(), N = nodes.length;
+    for (let i = 0; i < N; i++) {
+      const a = nodes[i];
+      for (let j = i + 1; j < N; j++) {
+        const b = nodes[j]; let dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy || .01;
+        if (d2 > 160000) continue;
+        const d = Math.sqrt(d2), min = a.r + b.r + 14;
+        let f = 2400 / d2; if (d < min) f += (min - d) * .5; // charge + collision
+        const fx = dx / d * f, fy = dy / d * f;
+        a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
+      }
+    }
+    for (const e of edges) {
+      const dx = e.t.x - e.s.x, dy = e.t.y - e.s.y, d = Math.hypot(dx, dy) || .01, len = 80 + e.s.r + e.t.r;
+      const f = (d - len) / d * .04;
+      e.s.vx += dx * f; e.s.vy += dy * f; e.t.vx -= dx * f; e.t.vy -= dy * f;
+    }
+    for (const n of nodes) {
+      const g = n.nb.size ? .0015 : .004; n.vx += (W / 2 - n.x) * g; n.vy += (H / 2 - n.y) * g;
+      if (n.fixed) { n.vx = n.vy = 0; continue; }
+      n.x += (n.vx *= .6) * alpha; n.y += (n.vy *= .6) * alpha;
+      pos.set(n.id, { x: n.x, y: n.y, vx: n.vx, vy: n.vy });
+    }
+  }
+  function loop() {
+    tick(); paint(); alpha *= .985;
+    raf = alpha > .02 ? requestAnimationFrame(loop) : 0;
+    if (!raf && !zoom.touched) fit();
+  }
+  function fit() { // frame the whole network once the layout settles, unless the user zoomed/panned
+    if (!nodes.length) return;
+    const [W, H] = size(), pad = 40;
+    const xs = nodes.flatMap((n) => [n.x - n.r, n.x + n.r]), ys = nodes.flatMap((n) => [n.y - n.r, n.y + n.r + 16]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const k = Math.min(1.2, (W - 2 * pad) / (x1 - x0 || 1), (H - 2 * pad) / (y1 - y0 || 1));
+    Object.assign(zoom, { k, x: W / 2 - k * (x0 + x1) / 2, y: H / 2 - k * (y0 + y1) / 2 }); applyView();
+  }
+  function kick(a) { alpha = Math.max(alpha, a); if (!raf) raf = requestAnimationFrame(loop); }
+
+  function toLocal(ev) {
+    const r = svgEl.getBoundingClientRect();
+    return [(ev.clientX - r.left - zoom.x) / zoom.k, (ev.clientY - r.top - zoom.y) / zoom.k];
+  }
+  let drag = null;
+  function startDrag(ev, n) {
+    ev.stopPropagation(); svgEl.setPointerCapture(ev.pointerId);
+    drag = { n, sx: ev.clientX, sy: ev.clientY, moved: false }; n.fixed = true; hideTip();
+  }
+  svgEl.addEventListener("pointerdown", (ev) => {
+    svgEl.setPointerCapture(ev.pointerId);
+    drag = { pan: true, sx: ev.clientX, sy: ev.clientY, vx: zoom.x, vy: zoom.y }; zoom.touched = true; svgEl.style.cursor = "grabbing";
+  });
+  svgEl.addEventListener("pointermove", (ev) => {
+    if (!drag) return;
+    if (drag.pan) { zoom.x = drag.vx + ev.clientX - drag.sx; zoom.y = drag.vy + ev.clientY - drag.sy; return applyView(); }
+    if (Math.hypot(ev.clientX - drag.sx, ev.clientY - drag.sy) > 3) drag.moved = true;
+    [drag.n.x, drag.n.y] = toLocal(ev); paint(); kick(.3);
+  });
+  svgEl.addEventListener("pointerup", () => {
+    if (drag && !drag.pan) { drag.n.fixed = false; if (!drag.moved && drag.n.kind === "topic") openTopic(drag.n.name); }
+    drag = null; svgEl.style.cursor = "";
+  });
+  svgEl.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    const r = svgEl.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+    zoom.touched = true;
+    const k = Math.min(4, Math.max(.25, zoom.k * Math.exp(-ev.deltaY * .0015)));
+    zoom.x = mx - (mx - zoom.x) * k / zoom.k; zoom.y = my - (my - zoom.y) * k / zoom.k; zoom.k = k; applyView();
+  }, { passive: false });
+
+  function hover(ev, n) {
+    if (drag) return;
+    svgEl.classList.add("focus");
+    for (const m of nodes) m.el.classList.toggle("hi", m === n || n.nb.has(m.id));
+    for (const e of edges) e.el.classList.toggle("hi", e.s === n || e.t === n);
+    const i = n.info || {};
+    if (n.kind === "topic") {
+      showTip(ev, el("div", {}, el("b", {}, (i.public ? "# " : "🔒 ") + n.name)),
+        tipLine("messages", fmt(i.messages)), tipLine("members", fmt(i.members)), tipLine("authors", fmt(i.authors)),
+        i.last_message_at ? el("div", { class: "meta" }, "last message " + when(i.last_message_at)) : null);
+    } else {
+      showTip(ev, el("div", {}, el("b", {}, n.name)), tipLine("messages", fmt(i.messages)),
+        tipLine("topics", fmt(i.topics)), tipLine("@mentions (" + periodName() + ")", fmt(i.mentions)),
+        i.last_active ? el("div", { class: "meta" }, "last post " + when(i.last_active)) : null);
+    }
+  }
+  function unhover() {
+    svgEl.classList.remove("focus"); hideTip();
+    for (const m of nodes) m.el.classList.remove("hi");
+    for (const e of edges) e.el.classList.remove("hi");
+  }
+  $("#graphReset").addEventListener("click", () => {
+    pos.clear(); update.sig = null; Object.assign(zoom, { k: 1, x: 0, y: 0, touched: false }); applyView(); if (data) update(data);
+  });
+  return { update, kick };
+})();
+
+function setView(v) {
+  view = v;
+  $("#viewConv").classList.toggle("active", v === "conv"); $("#viewDash").classList.toggle("active", v === "dash");
+  document.querySelector("main").hidden = v !== "conv"; $("#dash").hidden = v !== "dash";
+  if (v === "dash") loadDash();
+}
+$("#viewConv").addEventListener("click", () => setView("conv"));
+$("#viewDash").addEventListener("click", () => setView("dash"));
+$("#period").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button"); if (!b) return;
+  period = +b.dataset.d;
+  for (const x of $("#period").children) x.classList.toggle("active", x === b);
+  loadDash();
+});
+const refreshDash = () => { if (view !== "dash") return; clearTimeout(dashTimer); dashTimer = setTimeout(loadDash, 1000); };
+addEventListener("resize", () => { if (view === "dash" && metrics) { clearTimeout(dashTimer); dashTimer = setTimeout(loadDash, 200); } });
+
 connect();
 </script>
 </body>
