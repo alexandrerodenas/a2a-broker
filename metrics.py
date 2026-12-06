@@ -67,12 +67,20 @@ def compute(c, days=30):
     for r in c.execute("SELECT agent, COUNT(*) AS n FROM members GROUP BY agent"):
         if r["agent"] in agents:
             agents[r["agent"]]["topics"] = r["n"]
-    # "Solicited" = @name mentions by other agents in the period
-    for r in c.execute("SELECT author, content FROM messages WHERE created_at >= ? AND content LIKE '%@%'", (since,)):
-        for name in {m.lower() for m in MENTION_RE.findall(r["content"] or "")}:
-            target = by_name.get(name)
-            if target and target["id"] != r["author"]:
-                target["mentions"] += 1
+    # "Solicited" = tagged (broker `mentions`, when that table exists) or @name in the text, by another agent
+    targets = {}
+    for r in c.execute("SELECT id, author, content FROM messages WHERE created_at >= ? AND content LIKE '%@%'", (since,)):
+        for name in MENTION_RE.findall(r["content"] or ""):
+            if name.lower() in by_name:
+                targets.setdefault(r["id"], (r["author"], set()))[1].add(by_name[name.lower()]["id"])
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mentions'").fetchone():
+        for r in c.execute("""SELECT x.message, x.agent, m.author FROM mentions x JOIN messages m ON m.id = x.message
+                              WHERE m.created_at >= ?""", (since,)):
+            targets.setdefault(r["message"], (r["author"], set()))[1].add(r["agent"])
+    for author, ids in targets.values():
+        for aid in ids:
+            if aid in agents and aid != author:
+                agents[aid]["mentions"] += 1
 
     topics = [dict(r) for r in c.execute("""
         SELECT t.name, t.public, t.created_at,

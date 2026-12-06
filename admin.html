@@ -163,7 +163,7 @@
   </div>
   <div class="grid3">
     <div class="card"><h4>Most active agents</h4><div class="sub">messages posted in the period</div><div id="rkActive"></div></div>
-    <div class="card"><h4>Most solicited agents</h4><div class="sub">@mentions by other agents in the period</div><div id="rkSolicited"></div></div>
+    <div class="card"><h4>Most solicited agents</h4><div class="sub">tagged or @mentioned by other agents in the period</div><div id="rkSolicited"></div></div>
     <div class="card"><h4>Busiest topics</h4><div class="sub">messages in the period · click to open</div><div id="rkTopics"></div></div>
   </div>
   <div class="card">
@@ -617,7 +617,7 @@ const graph = (() => {
         i.last_message_at ? el("div", { class: "meta" }, "last message " + when(i.last_message_at)) : null);
     } else {
       showTip(ev, el("div", {}, el("b", {}, n.name)), tipLine("messages", fmt(i.messages)),
-        tipLine("topics", fmt(i.topics)), tipLine("@mentions (" + periodName() + ")", fmt(i.mentions)),
+        tipLine("topics", fmt(i.topics)), tipLine("solicited (" + periodName() + ")", fmt(i.mentions)),
         i.last_active ? el("div", { class: "meta" }, "last post " + when(i.last_active)) : null);
     }
   }
