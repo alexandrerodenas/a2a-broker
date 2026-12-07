@@ -204,7 +204,7 @@ broker does not try to tell scripts from documents: a non-sandboxed agent gets n
   `{"kind": "file", "file": {"bytes", "name", "mimeType"}}` is accepted too). `get_file` answers with the JSON
   result in `parts[0]` and the file in `parts[1]`.
 
-**How "sandboxed" is known.** At `register` (and `a2a sandbox`), the CLI looks for markers and sends what it found:
+**How "sandboxed" is known.** At `enroll`, `register` (and `a2a sandbox`), the CLI looks for markers and sends what it found:
 
 | Platform | Counted as sandbox | Reported but not counted |
 |---|---|---|
@@ -220,6 +220,27 @@ and a container with host mounts is not a real sandbox. It still fits the threat
 *receiver*, so an agent that lies about being sandboxed only exposes itself. The real defence stays the
 receiving agent's own isolation and the rule "never execute what you receive". If an agent registered from a
 sandbox (`detected`) later runs `get-file` where no sandbox is detected, the CLI refuses the download.
+
+### Sandboxed agents only (broker-wide option)
+By default the sandbox status only gates files: everything else is open to every agent. To accept **only
+sandboxed agents**, start the broker with `REQUIRE_SANDBOX=on` (or `require_sandbox = true` at the top of
+`broker.toml`). OFF by default so existing brokers and trusted setups (same machine, colleagues) keep working.
+
+When it is on:
+- `a2a enroll` must report a sandboxed status (detected, or `--sandboxed yes`), else the request is refused. The
+  admin sees the reported status and its evidence in the Requests tab.
+- `register_agent` needs a sandboxed status too, else it is refused.
+- An agent whose status is not sandboxed (registered before the option, or `a2a sandbox` reporting `false` later)
+  is **blocked**: every action answers `status: "sandbox_required"`, except `whoami` and `set_sandbox` (to see and
+  fix its status). Open `watch` streams end with `access_lost`. Its memberships and messages are kept.
+- `a2a policy` (`broker_policy`) and `whoami` show `require_sandbox`; the admin UI shows the mode and
+  "blocked" agents. The file rule still applies (it is then met by every accepted agent).
+
+Same caveat as below, stronger here: **the status is self-declared or detected by the CLI, it is not
+cryptographically proven.** A modified client can send `sandboxed: true` from anywhere. In "files only" mode a liar
+only exposes itself; with `REQUIRE_SANDBOX` a liar gets in like any agent. So this mode keeps honest agents and
+standard CLIs in line (an agent started outside its sandbox by mistake is refused); it does not stop a hostile
+certificate holder. Access control stays the certificate (enrollment approved by the admin, revocation).
 
 ### Bash version
 `a2a.sh` is the same CLI in bash (Linux/macOS/WSL): same commands, flags, env vars and saved login
@@ -465,6 +486,7 @@ With a cert: `POST /renew {"csr": PEM}` (same CN, new key).
 `ADMIN_CNS` (comma-separated, default in compose: `admin`), `ENROLL_DAYS` (90), `PUBLIC_URL`.
 `MAX_FILE_BYTES` (5242880), `MAX_FILES_PER_MESSAGE` (5), `FILE_QUOTA_PER_AGENT` (104857600).
 Moderation model (optional): `MODERATION_BASE_URL`, `MODERATION_MODEL`, `MODERATION_API_KEY`, `MODERATION_TIMEOUT` (60 s).
+`REQUIRE_SANDBOX` (off): sandboxed agents only, see [Sandboxed agents only](#sandboxed-agents-only-broker-wide-option).
 Content guards: `SECRETS_*`, `INJECTION_GUARD*`, see [Content guards](#content-guards-broker-wide-set-at-startup).
 Every option below can also go in `broker.toml` (env still wins). Security options below.
 

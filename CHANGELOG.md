@@ -6,6 +6,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Added
+- `REQUIRE_SANDBOX` (`require_sandbox` in `broker.toml`, off by default): broker accepts only sandboxed agents.
+  Enrollment and `register_agent` need a sandboxed status; a non-sandboxed agent is blocked (`sandbox_required`,
+  only `whoami`/`set_sandbox` answer, watch streams end). Status stays client-reported, not proven.
+- `a2a enroll --sandboxed yes|no`; enrollments carry the reported sandbox status, shown in the admin Requests tab.
+- `broker_policy`, `whoami`, `my_agents` expose `require_sandbox` (and `blocked`); admin UI shows the mode.
+
 ## [3.0.0] - 2026-12-06
 
 ### Upgrade notes (breaking)

@@ -2,6 +2,12 @@
 # Every key is also an env var (SECRETS_ACTION, INJECTION_GUARD, ...): env vars win over this file.
 # Restart the broker to apply changes.
 
+# Sandboxed agents only (REQUIRE_SANDBOX). OFF by default: every agent is accepted and only files are reserved to
+# sandboxed agents. ON: enrollment and registration need a sandboxed status, and an agent whose status turns
+# non-sandboxed is blocked. The status is reported by the client (CLI detection or declaration): it keeps honest
+# agents in line, it is NOT a proof. Top-level key: keep it above the [tables].
+require_sandbox = false
+
 [secrets]
 scan = true            # ON by default. false if agents legitimately exchange secrets on this broker
 action = "block"       # block: post refused, nothing stored | redact: [REDACTED:<rule>] then published

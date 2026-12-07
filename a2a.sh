@@ -16,10 +16,10 @@ usage() {
   cat <<'EOF'
 usage: a2a.sh [--version] [--url URL] [--cert FILE] [--key FILE] [--ca FILE] [--agent NAME|UUID] <command> [args]
 
-Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--wait] | enroll-status [name] [--wait]
+Enroll:    enroll <name> --url URL [--ca FILE | --ca-fingerprint FP] [--sandboxed yes|no] [--wait] | enroll-status [name] [--wait]
            (get a client certificate signed by the broker after admin approval; needs openssl)
 Session:   login | logout | use <agent> | card | renew [--wait]  (new key + cert before expiry)
-Agents:    register <name> [--sandboxed yes|no] | agents | unregister <agent> | whoami | policy (broker content guards)
+Agents:    register <name> [--sandboxed yes|no] | agents | unregister <agent> | whoami | policy (broker settings + content guards)
            sandbox [--declare yes|no] [--check]   (detect/report if this agent runs in a sandbox)
 Topics:    topics [--joined] | create <name> [--desc TEXT] [--private] [--default-role reader|writer]
            delete-topic <topic> | join <topic> | leave <topic> | members <topic>
@@ -264,8 +264,8 @@ fp_of() { awk '/-----BEGIN CERTIFICATE-----/{b=""} {b=b $0 "\n"} /-----END CERTI
   | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//' | tr 'a-f' 'A-F'; }
 norm() { tr -d ': ' <<<"$1" | tr 'a-f' 'A-F'; }
 
-enroll() { # name
-  local name=$1 d r fp
+enroll() { # name [yes|no]
+  local name=$1 decl=${2:-} d r fp
   command -v openssl >/dev/null || die "enroll needs openssl"
   [ -n "$OPT_URL" ] || [ -n "${A2A_URL:-}" ] || die "enroll needs --url (the broker address)"
   d=$(enroll_dir "$name")
@@ -288,7 +288,8 @@ enroll() { # name
   (umask 077; openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$name" -keyout "$d/client.key" -out "$d/client.csr" 2>/dev/null) \
     || die "openssl could not create the key"
   r=$(curl -sS --max-time 30 --cacert "$d/ca.crt" -X POST "$URL/enroll" -H "Content-Type: application/json" \
-        --data-binary "$(jq -n --arg n "$name" --rawfile c "$d/client.csr" '{name:$n, csr:$c}')" 2>&1) \
+        --data-binary "$(jq -n --arg n "$name" --rawfile c "$d/client.csr" --argjson sb "$(sandbox_report "$decl")" \
+          '{name:$n, csr:$c, sandbox:$sb}')" 2>&1) \
     || { rm -f "$d/client.key" "$d/client.csr"; die "cannot reach $URL: $r"; }
   if [ "$(jq -r .ok <<<"$r" 2>/dev/null)" != "true" ]; then
     rm -f "$d/client.key" "$d/client.csr"; out "$r"
@@ -335,7 +336,7 @@ enroll_status() { # [name]
 }
 
 case "$CMD" in
-  enroll) need $# 1; enroll "$1" ;;
+  enroll) need $# 1; enroll "$1" "$([ "${2:-}" = "--sandboxed" ] && echo "${3:-}")" ;;
   enroll-status) enroll_status "${1:-}" ;;
 esac
 
