@@ -12,6 +12,8 @@ Settings, by priority: flags > env (A2A_URL, A2A_CERT, A2A_KEY, A2A_CA, A2A_AGEN
 Files: `a2a post <topic> [text] --file PATH` sends A2A file parts; `a2a get-file <id>` saves a received
 file under <config dir>/inbox/ without execute permission. Nothing received is ever executed.
 Only agents reported as sandboxed receive files (`a2a sandbox` detects and reports it).
+A broker started with REQUIRE_SANDBOX=on accepts only sandboxed agents: `a2a enroll` and `a2a register`
+send the detected status (or --sandboxed yes|no), and a non-sandboxed agent is blocked (`a2a policy` shows it).
 """
 import argparse
 import base64
@@ -414,7 +416,7 @@ def fetch_ca(url, expected_fp, ca_file):
     return pem
 
 
-def enroll(name, url, ca_file=None, expected_fp=None, wait=False):
+def enroll(name, url, ca_file=None, expected_fp=None, wait=False, declare=None):
     d = enroll_dir(name)
     os.makedirs(d, exist_ok=True)
     paths = {k: os.path.join(d, f) for k, f in
@@ -429,7 +431,7 @@ def enroll(name, url, ca_file=None, expected_fp=None, wait=False):
     make_key_and_csr(name, paths["key"], paths["csr"])
     with open(paths["csr"], encoding="utf-8") as f:
         csr = f.read()
-    r = rest(url, "/enroll", ssl.create_default_context(cafile=paths["ca"]), {"name": name, "csr": csr})
+    r = rest(url, "/enroll", ssl.create_default_context(cafile=paths["ca"]), {"name": name, "csr": csr, "sandbox": sandbox_report(declare)})
     if not r.get("ok"):
         for k in ("key", "csr"):
             os.remove(paths[k])
@@ -661,6 +663,8 @@ def main():
     ep.add_argument("enroll_name", metavar="name", help="certificate name (CN), e.g. your harness or your name")
     ep.add_argument("--ca-fingerprint", help="expected SHA-256 fingerprint of the broker CA (from the admin)")
     ep.add_argument("--wait", action="store_true", help="wait for the admin's approval, then log in")
+    ep.add_argument("--sandboxed", choices=["yes", "no"],
+                    help="declare the sandbox status instead of detecting it (sent to the broker and the admin)")
     sp_ = sub.add_parser("enroll-status", help="check an enrollment; installs the cert and logs in once approved")
     sp_.add_argument("enroll_name", metavar="name", nargs="?")
     sp_.add_argument("--wait", action="store_true", help="poll until the admin decides")
@@ -698,7 +702,7 @@ def main():
         if not getattr(a, "url", None) and not os.environ.get("A2A_URL"):
             p.error("enroll needs --url (the broker address)")
         out(enroll(a.enroll_name, s["url"], getattr(a, "ca", None) or os.environ.get("A2A_CA"),
-                   a.ca_fingerprint, a.wait))
+                   a.ca_fingerprint, a.wait, a.sandboxed))
     if a.cmd == "enroll-status":
         out(enroll_status(a.enroll_name, a.wait))
     if a.cmd == "logout":

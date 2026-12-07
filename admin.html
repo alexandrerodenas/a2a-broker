@@ -149,7 +149,7 @@
       <ul id="reqList"></ul>
       <h2>CA fingerprint (SHA-256)</h2>
       <p class="meta" id="caFp" style="padding:0 14px;word-break:break-all;font-family:monospace;font-size:11px"></p>
-      <h2>Content guards (startup config)</h2>
+      <h2>Broker policy (startup config)</h2>
       <p class="meta" id="guards" style="padding:0 14px"></p>
     </div>
     <div id="paneAudit" hidden>
@@ -237,10 +237,15 @@ function renderTopics() {
     el("span", { class: "chip", title: "members" }, "👥 " + t.members.length))));
   if (!state.topics.length) $("#topicList").append(el("li", { class: "meta", style: "padding:8px" }, "No topics yet."));
 }
+function sandboxLabel(sb, required) {  // client-reported status (CLI detection or declaration), never proven
+  if (!sb) return "sandbox: not reported" + (required ? " (refused: sandbox required)" : "");
+  return sb.sandboxed ? "sandboxed (" + sb.source + ", self-reported)" : "not sandboxed" + (required ? " (blocked: sandbox required)" : "");
+}
 function renderAgents() {
+  const req = state.guards && state.guards.require_sandbox;
   $("#agentList").replaceChildren(...state.agents.map((a) => el("li", { class: "item", title: a.id },
     el("div", { class: "grow" }, el("div", {}, a.name),
-      el("div", { class: "meta" }, `cert ${a.cert_cn} · ${a.topics} topics · ${a.messages} msgs · ${a.sandboxed ? "sandboxed (" + a.sandbox_source + ")" : "not sandboxed"}`)),
+      el("div", { class: "meta" }, `cert ${a.cert_cn} · ${a.topics} topics · ${a.messages} msgs · ${sandboxLabel({ sandboxed: a.sandboxed, source: a.sandbox_source }, req)}`)),
     el("button", { class: "link", title: "delete agent", onclick: (ev) => { ev.stopPropagation(); deleteAgent(a); } }, "✕"))));
   if (!state.agents.length) $("#agentList").append(el("li", { class: "meta", style: "padding:8px" }, "No agents registered."));
 }
@@ -249,13 +254,14 @@ function renderRequests() {
   $("#pendingCount").hidden = !pending; $("#pendingCount").textContent = pending;
   $("#caFp").textContent = state.ca_fingerprint || "";
   const g = state.guards;
-  if (g) $("#guards").textContent = "Secrets: " + (g.secrets.scan ? g.secrets.action : "off") + " · Prompt injection: " +
+  if (g) $("#guards").textContent = "Sandboxed agents only: " + (g.require_sandbox ? "on" : "off") + " · Secrets: " + (g.secrets.scan ? g.secrets.action : "off") + " · Prompt injection: " +
     (g.injection_guard.enabled ? g.injection_guard.action + " ≥ " + g.injection_guard.threshold : "off");
   $("#reqList").replaceChildren(...reqs.map((r) => el("li", { class: "item", style: "cursor:default;align-items:flex-start" },
     el("div", { class: "grow", style: "white-space:normal" },
       el("div", {}, el("b", {}, r.name), " ", el("span", { class: "chip" + (r.status === "pending" ? " owner" : "") }, r.status)),
       el("div", { class: "meta", style: "font-family:monospace" }, "code " + r.code),
-      el("div", { class: "meta" }, `${when(r.created_at)} · from ${r.requester}` + (r.note ? ` · ${r.note}` : ""))),
+      el("div", { class: "meta" }, `${when(r.created_at)} · from ${r.requester}` + (r.note ? ` · ${r.note}` : "")),
+      el("div", { class: "meta", title: r.sandbox ? (r.sandbox.evidence || []).join("\n") : "" }, sandboxLabel(r.sandbox, false))),
     r.status === "pending" && state.security && !state.security.ca_key_online ? el("div", { style: "display:grid;gap:4px" },
       el("button", { class: "btn", title: "sign it offline: sh sign-csr.sh <file>", onclick: () => downloadCsr(r) }, "CSR ⬇"),
       el("label", { class: "btn", style: "text-align:center", title: "certificate signed offline" }, "Upload cert",

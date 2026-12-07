@@ -26,6 +26,7 @@ services:
       MODERATION_BASE_URL: ${MODERATION_BASE_URL:-}   # e.g. http://host.docker.internal:11434/v1 (Ollama)
       MODERATION_MODEL: ${MODERATION_MODEL:-}
       MODERATION_API_KEY: ${MODERATION_API_KEY:-}
+      REQUIRE_SANDBOX: ${REQUIRE_SANDBOX:-}           # off (default) | on = sandboxed agents only (README "Sandbox")
       # content guards, see README "Content guards" (or put them in broker.toml)
       SECRETS_SCAN: ${SECRETS_SCAN:-}                 # on (default) | off
       SECRETS_ACTION: ${SECRETS_ACTION:-}             # block (default) | redact

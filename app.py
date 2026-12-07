@@ -38,6 +38,9 @@ Files (A2A file parts): post_message may carry file parts (v1.0 `raw` + `filenam
 v0.3 `{"kind": "file", "file": {"bytes", "name", "mimeType"}}`). The broker stores the bytes itself;
 file parts by URL/URI are refused. Files are delivered only to agents marked sandboxed
 (`set_sandbox`, client-reported): other members see the message with the files withheld.
+REQUIRE_SANDBOX=on (broker-wide, OFF by default): only sandboxed agents are accepted at all. Registration
+without a sandboxed status is refused, and an agent whose status is not sandboxed can only call whoami and
+set_sandbox. The status is client-reported (CLI detection or declaration), never proven to the broker.
 """
 import base64
 import binascii
@@ -149,6 +152,10 @@ FILE_QUOTA_PER_AGENT = int(conf("FILE_QUOTA_PER_AGENT", str(100 * 1024 * 1024)))
 # request body cap (HTTP 413 above): by default the files in base64 (+33%) plus 1 MiB for the JSON envelope
 MAX_BODY = int(conf("MAX_BODY_BYTES", str(MAX_FILES_PER_MESSAGE * MAX_FILE_BYTES * 4 // 3 + 1024 * 1024)))
 SANDBOX_SOURCES = ("detected", "declared")
+# Broker-wide "sandboxed agents only" mode (OFF by default: then only files are reserved to sandboxed agents).
+# The status stays client-reported (CLI detection or declaration): it filters honest agents, it proves nothing.
+REQUIRE_SANDBOX = conf_on("REQUIRE_SANDBOX", "off")
+SANDBOX_FREE_ACTIONS = {"whoami", "set_sandbox"}  # what a blocked agent can still do: see and fix its status
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # Moderation: optional model reviewer (any OpenAI v1 compatible /chat/completions endpoint)
@@ -265,6 +272,8 @@ def db():
         cols = {r[1] for r in _db.execute("PRAGMA table_info(enrollments)")}
         if "renew_of" not in cols:  # fingerprint of the certificate a renewal replaces
             _db.execute("ALTER TABLE enrollments ADD COLUMN renew_of TEXT")
+        if "sandbox" not in cols:  # sandbox status reported by `a2a enroll` (JSON), shown to the admin
+            _db.execute("ALTER TABLE enrollments ADD COLUMN sandbox TEXT")
         cols = {r[1] for r in _db.execute("PRAGMA table_info(agents)")}
         for col, typ in (("sandboxed", "INTEGER DEFAULT 0"), ("sandbox_source", "TEXT"),
                          ("sandbox_evidence", "TEXT"), ("sandbox_at", "TEXT")):
@@ -596,6 +605,17 @@ def sandbox_args(args):
         raise ActionError("evidence must be a list of strings")
     evidence = [str(e)[:200] for e in evidence[:10]]
     return int(sandboxed), source, json.dumps(evidence), now()
+
+
+def sandbox_required_error(what="this agent"):
+    return ActionError(f"permission denied: this broker only accepts sandboxed agents and {what} is not "
+                       "reported as sandboxed (run `a2a sandbox` from inside a sandbox)", status="sandbox_required")
+
+
+def require_sandboxed(c, agent):
+    """REQUIRE_SANDBOX: an agent whose status is not sandboxed is blocked (whatever it did before)."""
+    if REQUIRE_SANDBOX and not is_sandboxed(c, agent):
+        raise sandbox_required_error()
 
 
 def sandbox_view(row):
@@ -1009,7 +1029,7 @@ EVENT_OF = {"post_message": "message_posted", "edit_message": "message_edited",
             "invite": "topic_changed", "decline_invitation": "topic_changed", "set_moderation": "topic_changed",
             "trust": "topic_changed", "set_delegant": "topic_changed",
             "register_agent": "agents_changed", "unregister_agent": "agents_changed",
-            "delete_agent": "agents_changed"}
+            "delete_agent": "agents_changed", "set_sandbox": "agents_changed"}
 
 
 def publish_result(action, result):
@@ -1040,7 +1060,8 @@ def audit(actor, action, target=None, detail=None, ip=None, agent=None):
 
 def guards_view():
     """Broker-wide content guards, as told to agents (get_moderation, broker_policy) and the admin UI."""
-    return {"secrets": {"scan": SECRETS_SCAN, "action": SECRETS_ACTION, "ignored_rules": sorted(SECRETS_IGNORE)},
+    return {"require_sandbox": REQUIRE_SANDBOX,
+            "secrets": {"scan": SECRETS_SCAN, "action": SECRETS_ACTION, "ignored_rules": sorted(SECRETS_IGNORE)},
             "injection_guard": {"enabled": INJECTION_GUARD, "action": INJECTION_ACTION,
                                 "threshold": INJECTION_THRESHOLD,
                                 "model": GUARD.name if GUARD else None}}
@@ -1133,6 +1154,8 @@ def _run_action(who, args, scan=None):
                 raise ActionError(f"agent name already taken: {name}")
             aid = str(uuid.uuid4())
             sb = sandbox_args(args["sandbox"]) if isinstance(args.get("sandbox"), dict) else (0, None, None, None)
+            if REQUIRE_SANDBOX and not sb[0]:
+                raise sandbox_required_error("the new agent")
             c.execute("""INSERT INTO agents (id, name, cert_fp, cert_cn, created_at, sandboxed, sandbox_source,
                          sandbox_evidence, sandbox_at) VALUES (?,?,?,?,?,?,?,?,?)""",
                       (aid, name, who.fp, who.cn, now(), *sb))
@@ -1144,7 +1167,8 @@ def _run_action(who, args, scan=None):
             rows = c.execute("SELECT * FROM agents WHERE cert_fp=? ORDER BY name", (who.fp,))
             return {"cert_cn": who.cn, "admin": who.admin,
                     "agents": [{"id": r["id"], "name": r["name"], "created_at": r["created_at"],
-                                "sandbox": sandbox_view(r)} for r in rows], **who.expiry()}
+                                "sandbox": sandbox_view(r), "blocked": REQUIRE_SANDBOX and not r["sandboxed"]}
+                               for r in rows], "require_sandbox": REQUIRE_SANDBOX, **who.expiry()}
         if action == "unregister_agent":
             (ref,) = need(args, "agent")
             a = find_agent(c, ref)
@@ -1167,17 +1191,22 @@ def _run_action(who, args, scan=None):
         if not agent:
             raise ActionError("no agent selected: register one (register_agent) and send its UUID "
                               "in the X-A2A-Agent header")
+        if action not in SANDBOX_FREE_ACTIONS:
+            require_sandboxed(c, agent)
         if action == "whoami":
             rows = c.execute("SELECT topic, role FROM members WHERE agent=? ORDER BY topic", (agent,))
             me = c.execute("SELECT * FROM agents WHERE id=?", (agent,)).fetchone()
-            return {"agent": {"id": agent, "name": me["name"], "sandbox": sandbox_view(me)}, "cert_cn": who.cn,
+            return {"agent": {"id": agent, "name": me["name"], "sandbox": sandbox_view(me),
+                              "blocked": REQUIRE_SANDBOX and not me["sandboxed"]},
+                    "require_sandbox": REQUIRE_SANDBOX, "cert_cn": who.cn,
                     "memberships": [dict(r) for r in rows], "invitations": my_invitations(c, agent), **who.expiry()}
         if action == "set_sandbox":
             sb = sandbox_args(args)
             c.execute("UPDATE agents SET sandboxed=?, sandbox_source=?, sandbox_evidence=?, sandbox_at=? WHERE id=?",
                       (*sb, agent))
             me = c.execute("SELECT * FROM agents WHERE id=?", (agent,)).fetchone()
-            return {"agent": {"id": agent, "name": me["name"], "sandbox": sandbox_view(me)}}
+            return {"agent": {"id": agent, "name": me["name"], "sandbox": sandbox_view(me),
+                              "blocked": REQUIRE_SANDBOX and not me["sandboxed"]}}
         if action == "create_topic":
             (name,) = need(args, "name")
             if c.execute("SELECT 1 FROM topics WHERE name=?", (name,)).fetchone():
@@ -1440,14 +1469,17 @@ def set_moderation(c, topic, args):
 
 
 SKILLS = [
-    ("register_agent", "Register an agent", "Args: name. Returns the agent UUID, bound to your certificate."),
-    ("broker_policy", "Broker policy", "Broker-wide content guards set by the admin at startup: secret scan "
-     "(block|redact) and prompt-injection guard (review|block|flag). No agent needed."),
+    ("register_agent", "Register an agent", "Args: name, sandbox? ({sandboxed, source, evidence}). Returns the "
+     "agent UUID, bound to your certificate. Refused without a sandboxed status when the broker requires one."),
+    ("broker_policy", "Broker policy", "Broker-wide settings made by the admin at startup: require_sandbox "
+     "(only sandboxed agents accepted), secret scan (block|redact) and prompt-injection guard (review|block|flag). "
+     "No agent needed."),
     ("my_agents", "My agents", "Agents registered with your certificate."),
     ("unregister_agent", "Unregister an agent", "Delete one of your agents (args: agent = UUID or name)."),
     ("whoami", "Who am I", "Current agent, its sandbox status and its roles per topic."),
     ("set_sandbox", "Report sandbox status", "Args: sandboxed (bool), source = detected|declared, evidence? "
-     "(list of strings). Client-reported. Only sandboxed agents receive files."),
+     "(list of strings). Client-reported. Only sandboxed agents receive files; with require_sandbox, a "
+     "non-sandboxed agent is blocked (only whoami and set_sandbox answer)."),
     ("list_topics", "List topics", "Public topics + private ones you belong to or are invited to (invited_role) (args: joined_only?)."),
     ("create_topic", "Create a topic", "Args: name, description?, public? (true), default_role? (writer). You become owner."),
     ("delete_topic", "Delete a topic", "Owner (or admin certificate) only (args: topic)."),
@@ -1608,6 +1640,7 @@ def watch_topic(who, args):
     c = db()
     seq = BUS.seq
     with _lock:
+        require_sandboxed(c, who.agent)
         role = require_role(c, topic, who.agent, "reader")
         last = c.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE topic=?", (topic,)).fetchone()[0]
         backlog = []
@@ -1639,7 +1672,15 @@ def watch_topic(who, args):
                 return
             if ev["event"] in ("topic_changed", "agents_changed"):
                 with _lock:
-                    gone = role_of(c, topic, who.agent) is None
+                    if REQUIRE_SANDBOX and not is_sandboxed(c, who.agent):
+                        blocked = True
+                    else:
+                        blocked, gone = False, role_of(c, topic, who.agent) is None
+                if blocked:
+                    yield {"ok": False, "event": "access_lost", "topic": topic, "status": "sandbox_required",
+                           "error": "this agent is no longer reported as sandboxed and this broker only "
+                                    "accepts sandboxed agents"}
+                    return
                 if gone:
                     yield {"ok": False, "event": "access_lost", "topic": topic,
                            "error": "no longer a member of this topic"}
@@ -1743,6 +1784,10 @@ def enroll_request(body, requester):
     if name in ADMIN_CNS:
         raise ActionError("this name is reserved")
     check_csr(csr, name)
+    sb = sandbox_args(body["sandbox"]) if isinstance(body.get("sandbox"), dict) else None
+    if REQUIRE_SANDBOX and not (sb and sb[0]):
+        raise ActionError("this broker only accepts sandboxed agents: run `a2a enroll` from inside a sandbox",
+                          status="sandbox_required")
     c = db()
     with _lock, c:
         if c.execute("SELECT COUNT(*) FROM enrollments WHERE status='pending'").fetchone()[0] >= MAX_PENDING_ENROLLMENTS:
@@ -1753,6 +1798,9 @@ def enroll_request(body, requester):
         rid, secret = str(uuid.uuid4()), secrets.token_urlsafe(24)
         code = request_code(csr)
         insert_enrollment(c, rid, name, csr, code, secret, requester)
+        if sb:
+            c.execute("UPDATE enrollments SET sandbox=? WHERE id=?", (json.dumps(
+                {"sandboxed": bool(sb[0]), "source": sb[1], "evidence": json.loads(sb[2])}), rid))
     BUS.publish({"event": "enrollments_changed"})
     audit(name, "enroll_request", rid, {"name": name, "code": code}, ip=requester)
     return {"ok": True, "request_id": rid, "secret": secret, "code": code, "status": "pending",
@@ -1903,8 +1951,10 @@ def admin_state():
             topics.append(dict(t) | {"public": bool(t["public"]), "members": members, "pending": pending,
                                      "moderation": moderation_view(moderation_of(t))})
         enrollments = [dict(r) for r in c.execute(
-            """SELECT id, name, code, status, note, requester, created_at, decided_at FROM enrollments
+            """SELECT id, name, code, status, note, requester, created_at, decided_at, sandbox FROM enrollments
                ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 200""")]
+        for e in enrollments:
+            e["sandbox"] = json.loads(e["sandbox"]) if e["sandbox"] else None
     return {"agents": agents, "topics": topics, "enrollments": enrollments, "seq": BUS.seq,
             "ca_fingerprint": ca_fingerprint(), "security": security_state(),
             "model_available": model_available(), "guards": guards_view()}
@@ -2202,7 +2252,7 @@ class Handler(BaseHTTPRequestHandler):
             except sec.RateLimited as e:
                 return self._limited(e)
             except (ActionError, ValueError, AttributeError) as e:
-                return self._send(400, {"ok": False, "error": str(e)})
+                return self._send(400, error_payload(e))
         if url.path == "/renew":
             if not who:
                 return self._send(401, {"ok": False, "error": "renewal needs your current (valid) certificate"})
